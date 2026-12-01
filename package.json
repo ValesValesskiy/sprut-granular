@@ -1,6 +1,6 @@
 {
   "name": "sprut-granular",
-  "version": "0.3.0-beta.2",
+  "version": "0.4.0-beta.1",
   "description": "Инструмент управления состоянием данных. Data state management tool, functional wrappers for values",
   "keywords": [
     "state management",
@@ -21,6 +21,7 @@
   },
   "author": "ValesValesskiy",
   "license": "MIT",
+  "type": "module",
   "scripts": {
     "build": "node ./scripts/build.js",
     "dev": "node ./scripts/build.js --dev",
@@ -32,19 +33,27 @@
       "types": "./dist/index.d.ts",
       "browser": {
         "types": "./dist/index.d.ts",
-        "import": "./dist/browser.js"
+        "import": "./dist/browser.esm.js"
       },
       "node": {
         "types": "./dist/index.d.ts",
-        "import": "./dist/node.js",
+        "import": "./dist/node.esm.js",
         "require": "./dist/node.cjs"
       },
-      "default": "./dist/node.js"
-    }
+      "default": "./dist/node.esm.js"
+    },
+    "./bundle.esm": "./dist/browser.bundle.esm.js",
+    "./bundle.iife": "./dist/browser.bundle.iife.js"
   },
   "types": "./dist/index.d.ts",
   "main": "./dist/node.cjs",
-  "module": "./dist/node.js",
+  "module": "./dist/browser.esm.js",
+  "jsdelivr": "./dist/browser.bundle.iife.js",
+  "unpkg": "./dist/browser.bundle.iife.js",
+  "files": [
+    "dist",
+    "readme.md"
+  ],
   "devDependencies": {
     "@trivago/prettier-plugin-sort-imports": "^6.0.2",
     "esbuild": "^0.28.0",

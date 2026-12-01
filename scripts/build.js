@@ -4,8 +4,27 @@ import fs from 'fs';
 
 const isWatch = process.argv.includes('--watch');
 const isDev = process.argv.includes('--dev') || isWatch;
-
 const isProd = process.argv.includes('--prod');
+
+const pkg = JSON.parse(fs.readFileSync('./package.json', 'utf8'));
+const globalName = pkg.name
+  .replace(/^@[^/]+\//, '')
+  .split(/[-_]+/)
+  .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+  .join('');
+
+const rootExport = pkg.exports?.['.'] ?? {};
+
+const outPaths = {
+  browserEsm: rootExport.browser?.import ?? pkg.module ?? 'dist/browser.esm.js',
+  nodeEsm: rootExport.node?.import ?? 'dist/node.esm.js',
+  nodeCjs: rootExport.node?.require ?? pkg.main ?? 'dist/node.cjs',
+  bundleEsm: pkg.exports?.['./bundle-esm'] ?? 'dist/browser.bundle.esm.js',
+  bundleIife:
+    pkg.exports?.['./bundle-iife'] ??
+    pkg.unpkg ??
+    'dist/browser.bundle.iife.js',
+};
 
 if (!isWatch && fs.existsSync('dist')) {
   console.log(warn('\nОчистка папки dist...'));
@@ -60,35 +79,60 @@ const common = {
   },
 };
 
+const browserDefine = {
+  IS_BROWSER: 'true',
+  IS_PROD: isProd ? 'true' : 'false',
+};
+const nodeDefine = { IS_BROWSER: 'false', IS_PROD: isProd ? 'true' : 'false' };
+
 async function build() {
   const configs = [
+    // Модульные сборки для npm и сборщиков (зависимости внешние)
     {
-      outfile: 'dist/browser.js',
-      format: 'iife',
-      globalName: 'app',
+      outfile: outPaths.browserEsm,
+      format: 'esm',
       platform: 'browser',
       target: 'es2022',
-      define: { IS_BROWSER: 'true', IS_PROD: isProd ? 'true' : 'false' },
+      define: browserDefine,
       logLevel: 'silent',
       packages: 'external',
     },
     {
-      outfile: 'dist/node.js',
+      outfile: outPaths.nodeEsm,
       format: 'esm',
       platform: 'node',
       target: 'node18',
-      define: { IS_BROWSER: 'false', IS_PROD: isProd ? 'true' : 'false' },
+      define: nodeDefine,
       logLevel: 'silent',
       packages: 'external',
     },
     {
-      outfile: 'dist/node.cjs',
+      outfile: outPaths.nodeCjs,
       format: 'cjs',
       platform: 'node',
       target: 'node18',
-      define: { IS_BROWSER: 'false', IS_PROD: isProd ? 'true' : 'false' },
+      define: nodeDefine,
       logLevel: 'silent',
       packages: 'external',
+    },
+
+    // Полные автономные сборки для браузера без сборщика (все зависимости вшиты)
+    {
+      outfile: outPaths.bundleEsm,
+      format: 'esm',
+      platform: 'browser',
+      target: 'es2022',
+      define: browserDefine,
+      logLevel: 'silent',
+    },
+    {
+      outfile: outPaths.bundleIife,
+      format: 'iife',
+      globalName,
+      platform: 'browser',
+      target: 'es2022',
+      define: browserDefine,
+      logLevel: 'silent',
     },
   ];
 
@@ -114,7 +158,9 @@ async function build() {
       console.log(`\n${fn('[TS]')}: ${fn(data.trim())}`);
     });
   } else {
-    console.log(warn('\nСборка бандлов:'));
+    console.log(
+      warn(`\nСборка бандлов для ${pkg.name} (global: ${globalName}):`)
+    );
 
     for (const conf of configs) {
       console.log(warn(`\nСборка [${conf.outfile}]...`));
