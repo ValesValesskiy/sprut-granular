@@ -1,4 +1,4 @@
-import { TaskManager } from '../../sprut-loop';
+import { TaskManager } from 'sprut-loop';
 
 export const awaiting = Symbol('awaiting');
 
