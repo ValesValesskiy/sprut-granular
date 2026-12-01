@@ -70,6 +70,7 @@ async function build() {
       target: 'es2022',
       define: { IS_BROWSER: 'true', IS_PROD: isProd ? 'true' : 'false' },
       logLevel: 'silent',
+      packages: 'external',
     },
     {
       outfile: 'dist/node.js',
@@ -78,6 +79,7 @@ async function build() {
       target: 'node18',
       define: { IS_BROWSER: 'false', IS_PROD: isProd ? 'true' : 'false' },
       logLevel: 'silent',
+      packages: 'external',
     },
     {
       outfile: 'dist/node.cjs',
@@ -86,6 +88,7 @@ async function build() {
       target: 'node18',
       define: { IS_BROWSER: 'false', IS_PROD: isProd ? 'true' : 'false' },
       logLevel: 'silent',
+      packages: 'external',
     },
   ];
 
