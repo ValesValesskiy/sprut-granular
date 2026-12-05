@@ -7,20 +7,41 @@ type NoInferType<T> = [T][T extends any ? 0 : never];
 type BaseManagement = {
   isArray: () => boolean;
   isReactive: () => boolean;
+  isAction: () => boolean;
+  isEvent: () => boolean;
 };
 
 type GetComparableKeys<T> = (value: T) => Array<any>;
 
+type ReactiveOptions = { force?: boolean };
+
 type ReactiveManagement<T> = BaseManagement & {
   get: (getComparableKeys?: GetComparableKeys<T>) => T;
-  set: (value: T | ((prevValue: T) => T)) => T;
+  set: (
+    value: T | ((prevValue: T, pendingValue: T) => T),
+    behavior?: ReactiveOptions
+  ) => T;
   hushGet: () => T | typeof awaiting;
 };
 
-type ComputedManagement<T> = BaseManagement & {
-  get: (getComparableKeys?: GetComparableKeys<T>) => T | typeof awaiting;
-  hushGet: () => T | typeof awaiting;
-  notify: (changes?: AnyReadableCell<any>, value?: any) => boolean;
+type ResolveComputedValue<
+  T,
+  HasAwaiting extends boolean,
+> = HasAwaiting extends true ? T | typeof awaiting : T;
+
+type ComputedManagement<
+  T,
+  HasAwaiting extends boolean = boolean,
+> = BaseManagement & {
+  get: (
+    getComparableKeys?: GetComparableKeys<T>
+  ) => ResolveComputedValue<T, HasAwaiting>;
+  hushGet: () => ResolveComputedValue<T, HasAwaiting>;
+  notify: (
+    changes?: AnyReadableCell<any>,
+    value?: any,
+    behavior?: ReactiveOptions
+  ) => boolean;
 };
 
 type ActionManagement = BaseManagement & {
@@ -63,8 +84,13 @@ type WhenArrayOptions = {
   isArray: true;
 };
 
-type ArrayDecorationManagement<Source, Item> = Omit<Source, 'get'> & {
-  get: () => Item[];
+type ArrayDecorationManagement<
+  Source extends { get: (...args: any[]) => any },
+  Item,
+> = Omit<Source, 'get'> & {
+  get: (
+    getComparableKeys?: GetComparableKeys<Item[]>
+  ) => ReturnType<Source['get']>;
   getOrderById: (id: ArrayItemId) => number | null;
   getItemCellById: (
     id: ArrayItemId,
@@ -97,7 +123,7 @@ type ArrayDecorationManagement<Source, Item> = Omit<Source, 'get'> & {
         index: number,
         array: Item[]
       ) => Acc,
-      initialValue: Acc,
+      initialValue: Acc | (() => Acc),
       options: Partial<ArrayDecoratorOptions<Acc[number]>> & WhenArrayOptions
     ): ArrayDecorationManagement<ComputedManagement<Acc>, Acc[number]>;
     <Acc extends any[]>(
@@ -107,7 +133,7 @@ type ArrayDecorationManagement<Source, Item> = Omit<Source, 'get'> & {
         index: number,
         array: Item[]
       ) => Acc,
-      initialValue: Acc,
+      initialValue: Acc | (() => Acc),
       options: ArrayDecoratorOptions<Acc[number]> & Partial<WhenArrayOptions>
     ): ArrayDecorationManagement<ComputedManagement<Acc>, Acc[number]>;
     <Acc>(
@@ -117,17 +143,11 @@ type ArrayDecorationManagement<Source, Item> = Omit<Source, 'get'> & {
         index: number,
         array: Item[]
       ) => Acc,
-      initialValue: Acc
+      initialValue: Acc | (() => Acc)
     ): ComputedManagement<Acc>;
   };
   sort: (sortHandler?: (a: Item, b: Item) => number) => void;
 };
-
-type SomeManagement<T = any> =
-  | ReactiveManagement<T>
-  | ComputedManagement<T>
-  | ActionManagement
-  | EventManagement;
 
 type ListenerManagement<T = any> =
   ComputedManagement<T> | ActionManagement | EventManagement;
@@ -160,6 +180,10 @@ function isAwaiting<T>(val: T | AwaitingPipe<T>): val is AwaitingPipe<T> {
   return typeof val === 'object' && val !== null && 'isAwaiting' in val;
 }
 
+function isAwaitingSymbol<T>(val: T | typeof awaiting): val is typeof awaiting {
+  return val === awaiting;
+}
+
 type CancelableAsyncResult<T = unknown> = {
   cancelAction: () => void;
   result?: T;
@@ -189,35 +213,27 @@ export type StateMachineConfig = {
 
 const NO_WATCH = Symbol('NO_WATCH');
 
-const isReactiveCheck = () => true as const;
-const noArrayCheck = () => false as const;
-const isArrayCheck = () => true as const;
+const positiveCheck = () => true as const;
+const negativeCheck = () => false as const;
 
 const defaultGetListCellId = (item: any) => item.id;
 
-function keyDescriptor<T>(
+export function keyDescriptor<T>(
   cell: AnyReadableCell<T>,
   selector: (value: T) => Array<any>
 ): KeyDescriptor<T> {
   return [cell, selector];
 }
 
-enum Priorities {
-  Value = 0,
-  Subscribers = 1,
-}
-
-enum ValuePriorities {
-  Value = 0,
-  StaticChangeKey,
-  ArrayPrenotify,
-  ComputeAndTrigger,
-}
-
-enum SubscribersPriorities {
-  Clear = 0,
-  AfterClear = 1,
-  DeleteKeys = 2,
+enum UpdatePhasePriority {
+  AssignValue = 10,
+  RefreshStaticKeys = 20,
+  ReindexArray = 30,
+  ClearSubs = 40,
+  RestoreSubs = 50,
+  DeleteDynamicKeys = 60,
+  ComputeAndEvents = 70,
+  ExecActions = 80,
 }
 
 export function createStateMachine({
@@ -241,37 +257,71 @@ export function createStateMachine({
 
   let idCount = 0;
 
-  const updateValue = (
-    callback: Parameters<UpdateTimingFunction>['0'],
-    priority: [ValuePriorities, ...number[]],
-    cellId: number
-  ) => {
-    updateLayer(
-      callback,
-      [...stateUpdatePriority, Priorities.Value, ...priority],
-      ['update-inner-value', cellId, priority[0]],
-      getTaskManager
-    );
+  const activeInPhase: Record<number, number> = {};
+  const scheduledKeys = new Set<string>();
+
+  const hasPendingLowerPhases = (targetPhase: UpdatePhasePriority) => {
+    for (const phase in activeInPhase) {
+      if (Number(phase) < targetPhase && activeInPhase[phase] > 0) {
+        return true;
+      }
+    }
+    return false;
   };
-  const updateSubscribers = (
+
+  const scheduleTask = (
     callback: Parameters<UpdateTimingFunction>['0'],
-    priority: number[],
+    priority: [UpdatePhasePriority, ...number[]],
     uniqueKeys: number[]
   ) => {
+    const phase = priority[0];
+    const dedupKey = `${phase}:${uniqueKeys.join(':')}`;
+
+    // Увеличиваем счётчик только если задача с таким ключом ещё не висит в очереди
+    if (!scheduledKeys.has(dedupKey)) {
+      scheduledKeys.add(dedupKey);
+      activeInPhase[phase] = (activeInPhase[phase] ?? 0) + 1;
+    }
+
+    const wrappedCallback = () => {
+      // Если это ExecActions, но в младших фазах (AssignValue, Compute) ещё есть работа —
+      // просто переносим себя на следующий виток микротаски, не снимая со счётчика:
+      if (
+        phase === UpdatePhasePriority.ExecActions &&
+        hasPendingLowerPhases(phase)
+      ) {
+        updateLayer(
+          wrappedCallback,
+          [...stateUpdatePriority, ...priority],
+          [phase, ...uniqueKeys],
+          getTaskManager
+        );
+        return;
+      }
+
+      scheduledKeys.delete(dedupKey);
+      activeInPhase[phase] = Math.max(0, (activeInPhase[phase] ?? 1) - 1);
+      callback();
+    };
+
     updateLayer(
-      callback,
-      [...stateUpdatePriority, Priorities.Subscribers, ...priority],
-      ['update-subscribers', ...uniqueKeys],
+      wrappedCallback,
+      [...stateUpdatePriority, ...priority],
+      [phase, ...uniqueKeys],
       getTaskManager
     );
   };
 
   let stack: Stack | undefined;
 
-  function addStack(value: ListenerManagement<unknown>, id: number) {
+  function addStack(
+    value: ListenerManagement<unknown>,
+    id: number,
+    stackData?: Stack['data']
+  ) {
     stack = {
       prev: stack,
-      data: { value, id, unsubscribeDependencyHandler: {} },
+      data: stackData ?? { value, id, unsubscribeDependencyHandler: {} },
     };
 
     if (stack.prev) {
@@ -330,37 +380,44 @@ export function createStateMachine({
 
     management.getItemCellById = (
       id,
-      { keyDescriptors = [], watchOrder = false } = { keyDescriptors: [] }
+      { keyDescriptors = [], watchOrder = false } = {}
     ) => {
       const cachedComputed = cellMapById[id];
 
       if (cachedComputed) {
         return cachedComputed;
-      } else {
-        return (cellMapById[id] = computedCell(
-          (() => {
-            if (id in mapById) {
-              management.get();
-            }
-
-            return mapById[id];
-          }) as () => any,
-          {
-            //force: watchOrder,
-            keyDescriptors: [
-              [
-                management,
-                () => [
-                  id in mapById,
-                  watchOrder ? sortedIds.get(id) : NO_WATCH,
-                ],
-              ],
-              ...(getListCellKey ?? []),
-              ...keyDescriptors,
-            ],
-          }
-        ));
       }
+
+      const hasCustomKeys = Boolean(
+        getListCellKey?.length || keyDescriptors.length
+      );
+
+      return (cellMapById[id] = computedCell(
+        (() => {
+          if (id in mapById) {
+            management.get();
+          }
+
+          return mapById[id];
+        }) as () => any,
+        {
+          //force: watchOrder,
+          keyDescriptors:
+            getListCellKey?.length || keyDescriptors?.length || watchOrder
+              ? [
+                  [
+                    management,
+                    () => [
+                      hasCustomKeys ? id in mapById : mapById[id],
+                      watchOrder ? sortedIds.get(id) : NO_WATCH,
+                    ],
+                  ],
+                  ...(getListCellKey ?? []),
+                  ...keyDescriptors,
+                ]
+              : undefined,
+        }
+      ));
     };
 
     management.getBindItemCellByIndex = (index, options) =>
@@ -419,7 +476,8 @@ export function createStateMachine({
         subs.add(stack.data);
       }
 
-      return getRawArray().length;
+      // @ts-ignore
+      return management.get((arr) => [arr.length ?? 0]).length ?? 0;
     };
 
     // Можно сделать механизм передачи функции как возвращаемое из mapHandler для проброса вычисления зависимостей на уровень реактивности элемента
@@ -430,11 +488,17 @@ export function createStateMachine({
         return cachedComputed;
       }
 
-      const forChache = computedCell(() => management.get().map(mapHandler), {
-        getListCellId: getListCellId as any,
-        getListCellKey,
-        isArray: true,
-      });
+      const forChache = computedCell(
+        () => {
+          const val = management.get();
+          return isAwaitingSymbol(val) ? ([] as any) : val.map(mapHandler);
+        },
+        {
+          getListCellId: getListCellId as any,
+          getListCellKey,
+          isArray: true,
+        }
+      );
 
       cellMapByMapHandler.set(mapHandler, forChache);
 
@@ -449,7 +513,12 @@ export function createStateMachine({
       }
 
       const forChache = computedCell(
-        () => management.get().filter(filterHandler),
+        () => {
+          const val = management.get();
+          return isAwaitingSymbol(val)
+            ? ([] as any)
+            : val.filter(filterHandler);
+        },
         {
           getListCellId: getListCellId as any,
           getListCellKey,
@@ -472,10 +541,15 @@ export function createStateMachine({
       initialValue: any,
       options?: any
     ) => {
-      return computedCell(
-        () => management.get().reduce(reduceHandler, initialValue),
-        options
-      );
+      return computedCell(() => {
+        const val = management.get();
+        return isAwaitingSymbol(val)
+          ? ([] as any)
+          : val.reduce(
+              reduceHandler,
+              initialValue instanceof Function ? initialValue() : initialValue
+            );
+      }, options);
     }) as any;
 
     management.sort = (sortHandler) => {
@@ -505,10 +579,10 @@ export function createStateMachine({
       }
     };
 
-    management.isArray = isArrayCheck;
+    management.isArray = positiveCheck;
 
     return {
-      preNotify: () => {
+      preNotify: (behavior?: ReactiveOptions) => {
         // Может переделаю на поиск отсутствующих и явно буду оповещать, не знаю
         const array = getRawArray();
         const prevCellMapById = cellMapById;
@@ -541,7 +615,6 @@ export function createStateMachine({
     getListCellId: (item: T, index: number, rawArray: T[]) => ArrayItemId;
     getListCellKey?: KeyDescriptor[];
   };
-  type ReactiveOptions = { force?: boolean };
 
   function manageGetterComparableKeys<T, V extends AnyReadableCell>(
     getComparableKeys: GetComparableKeys<T> | undefined,
@@ -604,6 +677,7 @@ export function createStateMachine({
     const thisId = idCount++;
 
     let current = value;
+    let pending = value;
     const subs = new Set<Stack['data']>();
     const management = {} as ReactiveManagement<T> &
       Partial<
@@ -629,35 +703,35 @@ export function createStateMachine({
       return current;
     };
 
-    management.set = (v) => {
+    management.set = (v, behavior) => {
       if (v instanceof Function) {
-        v = v(current);
+        v = v(current, pending);
       }
-      updateValue(
+
+      pending = v;
+
+      scheduleTask(
         () => {
-          if (!options?.force && current === v) {
+          if (!(options?.force || behavior?.force) && current === pending) {
             return current;
           }
 
-          current = v;
+          current = pending;
 
           if (preNotifyArray) {
-            updateValue(
-              preNotifyArray,
-              [ValuePriorities.ArrayPrenotify],
-              thisId
-            );
+            preNotifyArray(behavior);
           }
 
           triggerSubscribers(
             subs,
             management as unknown as AnyReadableCell,
             v,
-            thisId
+            thisId,
+            behavior
           );
         },
-        [ValuePriorities.Value],
-        thisId
+        [UpdatePhasePriority.AssignValue],
+        [thisId]
       );
 
       return v;
@@ -680,7 +754,9 @@ export function createStateMachine({
 
     management.hushGet = () => (isAwaiting<T>(current) ? awaiting : current);
     management.isArray = () => likeArray;
-    management.isReactive = isReactiveCheck;
+    management.isReactive = positiveCheck;
+    management.isAction = negativeCheck;
+    management.isEvent = negativeCheck;
 
     return management;
   }
@@ -805,10 +881,10 @@ export function createStateMachine({
       return resolved;
     };
 
-    management.notify = (changes, sourcevalue) => {
-      let isChanged = false;
+    management.notify = (changes, sourcevalue, behavior) => {
+      let isChanged = Boolean(behavior?.force || options.force);
 
-      if (changes) {
+      if (changes && !isChanged) {
         const keyDescriptors =
           options.keyDescriptors?.filter(([o]) => o === changes) ?? [];
 
@@ -824,29 +900,27 @@ export function createStateMachine({
               break;
             }
           }
-        } else {
-          isChanged = true;
-        }
 
-        if (!isChanged) {
-          return false;
+          if (!isChanged) {
+            return false;
+          }
         }
       }
 
       if (options.keyDescriptors) {
-        updateValue(
+        scheduleTask(
           () => {
             rewriteComputedKeyCache(
               options.keyDescriptors as KeyDescriptor[],
               keyCache
             );
           },
-          [ValuePriorities.StaticChangeKey],
-          thisId
+          [UpdatePhasePriority.RefreshStaticKeys],
+          [thisId]
         );
       }
 
-      updateValue(
+      scheduleTask(
         () => {
           currentPut = null;
           if (cancelPut) {
@@ -871,18 +945,23 @@ export function createStateMachine({
             cancelPut = value.callback(put);
           }
 
-          if (isChanged || options.force || value !== current) {
+          if (
+            isChanged ||
+            options.force ||
+            behavior?.force ||
+            value !== current
+          ) {
             current = value;
 
             if (preNotifyArray) {
               preNotifyArray();
             }
 
-            triggerSubscribers(subs, management, current, thisId);
+            triggerSubscribers(subs, management, current, thisId, behavior);
           }
         },
-        [ValuePriorities.ComputeAndTrigger],
-        thisId
+        [UpdatePhasePriority.ComputeAndEvents],
+        [thisId]
       );
 
       return true;
@@ -894,6 +973,11 @@ export function createStateMachine({
       current = compute();
       popStack();
       inited = true;
+
+      if (isAwaiting(current)) {
+        const put = (currentPut = createPut());
+        cancelPut = current.callback(put);
+      }
 
       const arrayDecorateManagement = decorateLikeArray(
         management as any,
@@ -912,7 +996,10 @@ export function createStateMachine({
     }
 
     function createPut() {
-      const put = (value: T | ((prev: T | typeof awaiting) => T)) => {
+      const put = (
+        value: T | ((prev: T | typeof awaiting) => T),
+        behavior?: ReactiveOptions
+      ) => {
         if (put === currentPut) {
           const prev = isAwaiting(current) ? awaiting : current;
           const nextValue = value instanceof Function ? value(prev) : value;
@@ -924,7 +1011,7 @@ export function createStateMachine({
               preNotifyArray();
             }
 
-            triggerSubscribers(subs, management, current, thisId);
+            triggerSubscribers(subs, management, current, thisId, behavior);
           }
         }
       };
@@ -934,7 +1021,9 @@ export function createStateMachine({
 
     management.hushGet = () => (isAwaiting(current) ? awaiting : current);
     management.isArray = () => likeArray;
-    management.isReactive = isReactiveCheck;
+    management.isReactive = positiveCheck;
+    management.isAction = negativeCheck;
+    management.isEvent = negativeCheck;
 
     return management;
   }
@@ -943,36 +1032,38 @@ export function createStateMachine({
     subs: Set<Stack['data']>,
     sourceManagement: AnyReadableCell<unknown>,
     value: T,
-    cellId: number
+    cellId: number,
+    behavior?: ReactiveOptions
   ) {
     const _subs = [...subs.values()];
 
-    updateSubscribers(
+    scheduleTask(
       () => {
         subs.clear();
       },
-      [SubscribersPriorities.Clear],
-      [cellId, 0]
+      [UpdatePhasePriority.ClearSubs],
+      [cellId]
     );
 
     for (let stackData of _subs) {
-      if (stackData.comparableKeys) {
+      if (stackData.comparableKeys && !behavior?.force) {
         const newKeys = stackData.getComparableKeys!.get(sourceManagement);
         const arrayKeys = stackData.comparableKeys.get(sourceManagement);
 
         if (!newKeys || !arrayKeys) {
-          updateSubscribers(
+          scheduleTask(
             () => {
               stackData.comparableKeys!.delete(sourceManagement);
               stackData.getComparableKeys!.delete(sourceManagement);
             },
-            [SubscribersPriorities.DeleteKeys],
+            [UpdatePhasePriority.DeleteDynamicKeys],
             [cellId, stackData.id]
           );
 
           stackData.value.notify(
             value instanceof Object ? sourceManagement : undefined,
-            value
+            value,
+            behavior
           );
 
           continue;
@@ -989,12 +1080,12 @@ export function createStateMachine({
         }
 
         if (!isChanged) {
-          updateSubscribers(
+          scheduleTask(
             () => {
               subs.add(stackData);
             },
-            [SubscribersPriorities.AfterClear],
-            [cellId, 1, stackData.id]
+            [UpdatePhasePriority.RestoreSubs],
+            [cellId, stackData.id]
           );
 
           continue;
@@ -1004,19 +1095,34 @@ export function createStateMachine({
         stackData.getComparableKeys!.delete(sourceManagement);
       }
 
-      const isAccepted = stackData.value.notify(
-        value instanceof Object ? sourceManagement : undefined,
-        value
-      );
-
-      if (isAccepted === false) {
-        updateSubscribers(
+      if (stackData.value.isAction()) {
+        scheduleTask(
           () => {
-            subs.add(stackData);
+            stackData.value.notify(
+              value instanceof Object ? sourceManagement : undefined,
+              value,
+              behavior
+            );
           },
-          [SubscribersPriorities.AfterClear],
-          [cellId, 2, stackData.id]
+          [UpdatePhasePriority.ExecActions],
+          [stackData.id]
         );
+      } else {
+        const isAccepted = stackData.value.notify(
+          value instanceof Object ? sourceManagement : undefined,
+          value,
+          behavior
+        );
+
+        if (isAccepted === false) {
+          scheduleTask(
+            () => {
+              subs.add(stackData);
+            },
+            [UpdatePhasePriority.RestoreSubs],
+            [cellId, stackData.id]
+          );
+        }
       }
     }
   }
@@ -1041,9 +1147,11 @@ export function createStateMachine({
       popStack();
     };
 
-    management.isReactive = isReactiveCheck;
+    management.isReactive = positiveCheck;
 
-    management.isArray = noArrayCheck;
+    management.isArray = negativeCheck;
+    management.isAction = positiveCheck;
+    management.isEvent = negativeCheck;
 
     return management.notify;
   }
@@ -1067,7 +1175,7 @@ export function createStateMachine({
     }
 
     const getEventDescriptFromResolverAndTriggerSubscribers = () => {
-      addStack(management, idCount);
+      addStack(management, thisId);
       const eventDescriptor = eventResolver();
       popStack();
 
@@ -1106,7 +1214,12 @@ export function createStateMachine({
     management.listen = (event) => {
       if (stack) {
         if (event) {
-          subs.get(event)?.add(stack.data);
+          const sub = stack.data;
+
+          subs.get(event)?.add(sub);
+          stack.data.unsubscribeDependencyHandler[thisId] = () => {
+            subs.get(event)?.delete(sub);
+          };
         } else {
           for (let e of events) {
             subs.get(e)?.add(stack.data);
@@ -1125,9 +1238,11 @@ export function createStateMachine({
       }
     };
 
-    management.isArray = noArrayCheck;
+    management.isArray = negativeCheck;
 
-    management.isReactive = isReactiveCheck;
+    management.isReactive = positiveCheck;
+    management.isAction = negativeCheck;
+    management.isEvent = positiveCheck;
 
     getEventDescriptFromResolverAndTriggerSubscribers();
 
@@ -1144,7 +1259,7 @@ export function createStateMachine({
     }
 
     return <T extends () => void | (() => void)>(callback: T) => {
-      addStack(stackData.value, stackData.id);
+      addStack(stackData.value, stackData.id, stackData);
       const cancelAction = callback();
       popStack();
 
@@ -1166,7 +1281,7 @@ export function createStateMachine({
     let cancelAction: (() => void) | null = null;
 
     return (...args: Args): UnwrapResult<R> => {
-      addStack(stackData.value, stackData.id);
+      addStack(stackData.value, stackData.id, stackData);
       const result = callback(...args);
       popStack();
 

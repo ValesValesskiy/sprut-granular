@@ -1,6 +1,7 @@
 import { exec } from 'child_process';
 import * as esbuild from 'esbuild';
 import fs from 'fs';
+import { fileURLToPath } from 'url';
 
 const isWatch = process.argv.includes('--watch');
 const isDev = process.argv.includes('--dev') || isWatch;
@@ -26,7 +27,9 @@ const outPaths = {
     'dist/browser.bundle.iife.js',
 };
 
-if (!isWatch && fs.existsSync('dist')) {
+const isDirectRun = process.argv[1] === fileURLToPath(import.meta.url);
+
+if (!isDirectRun && !isWatch && fs.existsSync('dist')) {
   console.log(warn('\nОчистка папки dist...'));
 
   fs.rmSync('dist', { recursive: true, force: true });
@@ -180,7 +183,9 @@ async function build() {
   }
 }
 
-build().catch(console.error);
+if (isDirectRun) {
+  build().catch(console.error);
+}
 
 function success(str) {
   return `\x1b[32m${str}\x1b[0m`;
@@ -190,4 +195,21 @@ function error(str) {
 }
 function warn(str) {
   return `\x1b[33m${str}\x1b[0m`;
+}
+
+// Для сборки файлов, для тестов
+export async function buildFileForTest(filePath) {
+  const result = await esbuild.build({
+    ...common,
+    entryPoints: [filePath],
+    write: false,
+    minify: false,
+    drop: undefined,
+    format: 'cjs',
+    platform: 'node',
+    target: 'node18',
+    define: nodeDefine,
+    logLevel: 'silent',
+  });
+  return result.outputFiles[0].text;
 }

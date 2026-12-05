@@ -39,7 +39,7 @@
 - [Очистка от зависимостей и слушателей](#dissociate)
 - [Метод, модификатор поведения - hushGet](#hushGet)
 - [Утилиты isReactiveCell, isReactiveArrayCell](#utils)
-- [Таймаут функция](#timeout)
+- [Планировщик и таймаут функция (sprut-loop)](#timeout)
 - [Средства разработчика и дебаг](#devTools)
 
 <br>
@@ -88,15 +88,20 @@ const name = reactiveCell('Alex');
 console.log(name.get()); // 'Alex'
 
 name.set('Max');
-name.set((prev) => prev + '!');
+// prev — значение на начало текущего тика, pending — аккумулятор внутри тика
+name.set((prev, pending) => pending + '!');
 console.log(name.get()); // 'Max!'
 ```
 
-По умолчанию, если новое значение строго равно старому (`current === v`), подписчики не оповещаются. Чтобы принудительно вызвать оповещение подписчиков даже при том же значении, передаётся опция `{ force: true }`:
+По умолчанию, если новое значение строго равно старому (`current === v`), подписчики не оповещаются. Чтобы принудительно вызвать оповещение подписчиков даже при том же значении, передаётся опция `{ force: true }` при создании ячейки или разово вторым аргументом в `.set()`:
 
 ```ts
 const flag = reactiveCell(true, { force: true });
 flag.set(true); // подписчики всё равно сработают
+
+const user = reactiveCell({ name: 'Ivan' });
+user.get().name = 'Petr';
+user.set(user.get(), { force: true }); // разовое принудительное обновление по той же ссылке
 ```
 
 <br>
@@ -294,7 +299,7 @@ console.log(sum.get()); // 80
 **Кеширование срезов `map` и `filter`:**
 Созданные через `.map(fn)` и `.filter(fn)` производные ячейки кешируются во внутренних `WeakMap` по ссылке на переданную функцию-обработчик (`fn`). Если вызывать `.map(fn)` или `.filter(fn)` повторно с той же ссылкой на функцию (например, вынесенной за пределы компонента или эффекта), новый `computedCell` не создаётся — возвращается уже существующий реактивный срез. Как только ссылка на функцию перестаёт использоваться, сборщик мусора автоматически очищает кеш.
 
-Если метод `.reduce(fn, initialValue, options?)` возвращает новый массив, для получения декорированного реактивного массива третьим аргументом передаются `{ isArray: true }` (и `getListCellId`, если у элементов нет поля `id`).
+В метод `.reduce(fn, initialValue, options?)` в качестве `initialValue` можно передать функцию-фабрику `() => []`, чтобы на каждом пересчёте создавался свежий аккумулятор без мутации исходного. Если `.reduce()` возвращает новый массив, третьим аргументом передаются `{ isArray: true }` (и `getListCellId`, если у элементов нет поля `id`).
 
 <br>
 
@@ -306,7 +311,7 @@ console.log(sum.get()); // 80
 
 Для гранулярной подписки на конкретный элемент списка без перерисовки всего массива используются мемоизированные ячейки элементов:
 
-- `getItemCellById(id, options?)` — возвращает `ComputedManagement<Item>` для элемента с указанным `id`. По умолчанию не реагирует на изменение позиции элемента в массиве, если не передано `{ watchOrder: true }`.
+- `getItemCellById(id, options?)` — возвращает `ComputedManagement<Item>` для элемента с указанным `id`. Если `getListCellKey` и `keyDescriptors` не переданы, отслеживает изменение ссылки на сам элемент массива; если ключи переданы — проверяет только их. По умолчанию не реагирует на изменение позиции элемента в массиве, если не передано `{ watchOrder: true }`.
 - `getItemCellByIndex(index, options?)` — возвращает ячейку, привязанную строго к позиции `index` в массиве (при сортировке или удалении элементов вернёт новый элемент, оказавшийся на этом индексе).
 - `getBindItemCellByIndex(index, options?)` — находит элемент по текущему `index` в момент вызова, но далее привязывается к нему по `id` (с включённым `{ watchOrder: true }`).
 - `getItemCells(options?)` / `getBindItemCells(options?)` — возвращают массив ячеек для всех текущих элементов (по индексам или с привязкой по `id` соответственно).
@@ -320,9 +325,7 @@ const list = reactiveCell([
   { id: 'b', text: 'Второй' },
 ]);
 
-const itemA = list.getItemCellById('a', {
-  keyDescriptors: [[list, () => [list.get().find((i) => i.id === 'a')?.text]]],
-});
+const itemA = list.getItemCellById('a');
 
 const logItem = actionCell(() => {
   console.log('Элемент A:', itemA.get());
@@ -349,7 +352,7 @@ list.sort((a, b) => b.id.localeCompare(a.id));
 ```ts
 import { createStateMachine, awaiting } from 'sprut-granular';
 
-const { reactiveCell, computedCell, actionCell } = createStateMachine();
+const { reactiveCell, computedCell, actionCell, pipe } = createStateMachine();
 
 const query = reactiveCell('react');
 
@@ -531,13 +534,27 @@ console.log(isReactiveArrayCell(arr)); // true
 
 <br>
 
-## <span id="timeout">Таймаут функция:</span>
+## <span id="timeout">Таймаут функция и планировщик (sprut-loop):</span>
 
 - [К оглавлению](#contents)
 
 <br>
 
-> 🚧 Раздел в разработке: планируется подключение планировщика очередей (`sprut-loop`) и настройка функции батчинга обновлений (`setTimeout`, `queueMicrotask`, `requestAnimationFrame`).
+По умолчанию `createStateMachine()` использует встроенный экземпляр `TaskManager` из `sprut-loop`, который батчит, упорядочивает по фазам и дедуплицирует все обновления в микротаске (`queueMicrotask`).
+
+При необходимости можно передать свой экземпляр `taskManager`, задать базовый слой приоритетов `stateUpdatePriority` или полностью переопределить функцию планирования через `updateTaskMethod`:
+
+```ts
+import { createStateMachine } from 'sprut-granular';
+import { TaskManager } from 'sprut-loop';
+
+const loop = new TaskManager();
+
+const { reactiveCell, computedCell } = createStateMachine({
+  taskManager: loop,
+  stateUpdatePriority: [1], // базовый слой приоритетов в общем планировщике
+});
+```
 
 <br>
 
