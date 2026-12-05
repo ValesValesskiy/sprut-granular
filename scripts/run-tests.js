@@ -13,10 +13,20 @@ await runTestSuite({
   //   'utf8'
   // ),
   onComplete: (reports) => {
+    let isError = false;
+
     for (const r of reports) {
       console.log(
         `${r.result ? '✅' : '❌'} [${r.testIndex}] (${r.fileName}) ${r.testName} (${(r.finishTime ?? 0) - r.startTime}ms)`
       );
+
+      if (!r.result) {
+        isError = true;
+      }
+    }
+
+    if (isError) {
+      process.exit(1);
     }
   },
 });

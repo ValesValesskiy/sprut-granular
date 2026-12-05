@@ -27,7 +27,13 @@
     "dev": "node ./scripts/build.js --dev",
     "dev-watch": "node ./scripts/build.js --watch",
     "prod": "node ./scripts/build.js --prod",
-    "test": "node ./scripts/run-tests.js"
+    "test": "node ./scripts/run-tests.js",
+    "release": "node ./scripts/release.js",
+    "release:beta": "node ./scripts/release.js prerelease",
+    "release:patch": "node ./scripts/release.js prepatch",
+    "release:minor": "node ./scripts/release.js preminor",
+    "release:stable:patch": "node ./scripts/release.js patch",
+    "release:stable:minor": "node ./scripts/release.js minor"
   },
   "exports": {
     ".": {
