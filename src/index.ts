@@ -1299,11 +1299,11 @@ export function createStateMachine({
   }
 
   function isReactiveCell(cell: BaseManagement) {
-    return cell.isReactive();
+    return cell.isReactive?.() ?? false;
   }
 
   function isReactiveArrayCell(cell: BaseManagement) {
-    return cell.isArray?.();
+    return cell.isArray?.() ?? false;
   }
 
   return {
