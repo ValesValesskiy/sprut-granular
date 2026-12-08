@@ -245,9 +245,7 @@ export function createStateMachine({
     stateUpdatePriority = [0];
   }
 
-  if (!taskManager) {
-    taskManager = new TaskManager();
-  }
+  taskManager = taskManager ?? new TaskManager();
 
   const getTaskManager = () => taskManager;
 

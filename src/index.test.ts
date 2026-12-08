@@ -1,4 +1,3 @@
-import { test } from 'sprut-check';
 import { TaskManager } from 'sprut-loop';
 
 import { createStateMachine, awaiting, keyDescriptor } from '../src';

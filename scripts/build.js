@@ -20,9 +20,9 @@ const outPaths = {
   browserEsm: rootExport.browser?.import ?? pkg.module ?? 'dist/browser.esm.js',
   nodeEsm: rootExport.node?.import ?? 'dist/node.esm.js',
   nodeCjs: rootExport.node?.require ?? pkg.main ?? 'dist/node.cjs',
-  bundleEsm: pkg.exports?.['./bundle-esm'] ?? 'dist/browser.bundle.esm.js',
+  bundleEsm: pkg.exports?.['./bundle.esm'] ?? 'dist/browser.bundle.esm.js',
   bundleIife:
-    pkg.exports?.['./bundle-iife'] ??
+    pkg.exports?.['./bundle.iife'] ??
     pkg.unpkg ??
     'dist/browser.bundle.iife.js',
 };
@@ -210,6 +210,7 @@ export async function buildFileForTest(filePath) {
     target: 'node18',
     define: nodeDefine,
     logLevel: 'silent',
+    packages: 'external',
   });
   return result.outputFiles[0].text;
 }
