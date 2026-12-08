@@ -28,12 +28,12 @@
     "dev-watch": "node ./scripts/build.js --watch",
     "prod": "node ./scripts/build.js --prod",
     "test": "node ./scripts/run-tests.js",
-    "release": "node ./scripts/release.js",
-    "release:beta": "node ./scripts/release.js prerelease",
-    "release:patch": "node ./scripts/release.js prepatch",
-    "release:minor": "node ./scripts/release.js preminor",
-    "release:stable:patch": "node ./scripts/release.js patch",
-    "release:stable:minor": "node ./scripts/release.js minor"
+    "release": "node ./scripts/publish.js",
+    "release:beta": "node ./scripts/publish.js prerelease",
+    "release:patch": "node ./scripts/publish.js prepatch",
+    "release:minor": "node ./scripts/publish.js preminor",
+    "release:stable:patch": "node ./scripts/publish.js patch",
+    "release:stable:minor": "node ./scripts/publish.js minor"
   },
   "exports": {
     ".": {
