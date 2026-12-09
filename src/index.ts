@@ -92,6 +92,8 @@ type ArrayDecorationManagement<
     getComparableKeys?: GetComparableKeys<Item[]>
   ) => ReturnType<Source['get']>;
   getOrderById: (id: ArrayItemId) => number | null;
+  getComputedOrderById: (id: ArrayItemId) => number | null;
+  getComputedOrderByIdRelative: (id: ArrayItemId) => number | null;
   getItemCellById: (
     id: ArrayItemId,
     options?: ArrayCellOptions
@@ -375,6 +377,26 @@ export function createStateMachine({
 
     // Если усложнять функцию, то в ключах внутри getItemCellById нвдо дёргать будет management.getOrderById вместо прямого доступа к sortedIds
     management.getOrderById = (id) => sortedIds.get(id) ?? null;
+
+    management.getComputedOrderByIdRelative = (id) => {
+      const getNeighbors = () => {
+        const idx = sortedIds.get(id);
+        if (idx === undefined) return [null, null, false];
+        return [
+          idMapByIndex[idx - 1] ?? null,
+          idMapByIndex[idx + 1] ?? null,
+          true,
+        ];
+      };
+
+      management.get(getNeighbors);
+      return sortedIds.get(id) ?? null;
+    };
+
+    management.getComputedOrderById = (id) => {
+      management.get(() => [sortedIds.get(id)]);
+      return sortedIds.get(id) ?? null;
+    };
 
     management.getItemCellById = (
       id,

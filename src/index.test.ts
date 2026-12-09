@@ -1490,3 +1490,147 @@ test('16. Комбинация двух pipe в одном computed и обща�
     );
   });
 });
+// ============================================================================
+// 17. Реактивный порядок элементов: getOrderById, getComputedOrderById и getComputedOrderByIdRelative
+// ============================================================================
+test('17. Отслеживание позиции элемента: getOrderById, getComputedOrderById и getComputedOrderByIdRelative', ({
+  value,
+  event,
+  when,
+}) => {
+  const { sm } = createTestStore();
+
+  const items = sm.reactiveCell([
+    { id: 'a', label: 'A' },
+    { id: 'b', label: 'B' },
+    { id: 'c', label: 'C' },
+    { id: 'd', label: 'D' },
+  ]);
+
+  let absRunsC = 0;
+  const absOrderC = sm.computedCell(() => {
+    absRunsC++;
+    return items.getComputedOrderById('c');
+  });
+
+  let relRunsC = 0;
+  const relOrderC = sm.computedCell(() => {
+    relRunsC++;
+    return items.getComputedOrderByIdRelative('c');
+  });
+
+  value(
+    'Начальные позиции элемента "c" (индекс 2, соседи b и d)',
+    () => [
+      items.getOrderById('c'),
+      absOrderC.get(),
+      relOrderC.get(),
+      absRunsC,
+      relRunsC,
+    ],
+    (v) => v.mustBeEquals('индекс 2 и по 1 запуску', [2, 2, 2, 1, 1])
+  );
+  event(
+    'orderTrackingFlow',
+    'Вставка в начало (меняется индекс, но не соседи), затем перестановка соседей и удаление',
+    async ({ happend }) => {
+      // 1. Вставляем 'x' в начало: ['x', 'a', 'b', 'c', 'd']
+      // Индекс 'c' стал 3 (absOrderC должен сработать), но соседи 'b' и 'd' не изменились (relOrderC молчит!)
+      items.set([
+        { id: 'x', label: 'X' },
+        { id: 'a', label: 'A' },
+        { id: 'b', label: 'B' },
+        { id: 'c', label: 'C' },
+        { id: 'd', label: 'D' },
+      ]);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterPrepend = {
+        rawOrder: items.getOrderById('c'),
+        absVal: absOrderC.get(),
+        absRuns: absRunsC,
+        relVal: relOrderC.get(),
+        relRuns: relRunsC,
+      };
+
+      // 2. Меняем местами 'b' и 'c': ['x', 'a', 'c', 'b', 'd']
+      // Теперь изменились и индекс (стал 2), и соседи ('a' и 'b') -> должны сработать оба!
+      items.set([
+        { id: 'x', label: 'X' },
+        { id: 'a', label: 'A' },
+        { id: 'c', label: 'C' },
+        { id: 'b', label: 'B' },
+        { id: 'd', label: 'D' },
+      ]);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterSwap = {
+        rawOrder: items.getOrderById('c'),
+        absVal: absOrderC.get(),
+        absRuns: absRunsC,
+        relVal: relOrderC.get(),
+        relRuns: relRunsC,
+      };
+
+      // 3. Удаляем элемент 'c' из массива -> оба должны вернуть null
+      items.set([
+        { id: 'x', label: 'X' },
+        { id: 'a', label: 'A' },
+        { id: 'b', label: 'B' },
+        { id: 'd', label: 'D' },
+      ]);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      happend(true, {
+        afterPrepend,
+        afterSwap,
+        afterDelete: {
+          rawOrder: items.getOrderById('c'),
+          absVal: absOrderC.get(),
+          relVal: relOrderC.get(),
+        },
+      });
+    },
+    { timeout: 500 }
+  );
+
+  when('orderTrackingFlow', ({ eventData, value: v }) => {
+    v(
+      'При вставке в начало absOrder обновился на 3, а relOrder (соседи b и d) не дёрнулся',
+      () => eventData.afterPrepend,
+      (t) =>
+        t.mustBeEquals('abs=3 (2 запуска), rel=2 (1 запуск)', {
+          rawOrder: 3,
+          absVal: 3,
+          absRuns: 2,
+          relVal: 2,
+          relRuns: 1,
+        })
+    );
+    v(
+      'При перестановке с соседом обновились оба реактивных ордера',
+      () => eventData.afterSwap,
+      (t) =>
+        t.mustBeEquals('abs=2 (3 запуска), rel=2 (2 запуска)', {
+          rawOrder: 2,
+          absVal: 2,
+          absRuns: 3,
+          relVal: 2,
+          relRuns: 2,
+        })
+    );
+    v(
+      'После удаления элемента все методы порядка возвращают null',
+      () => eventData.afterDelete,
+      (t) =>
+        t.mustBeEquals('все равны null', {
+          rawOrder: null,
+          absVal: null,
+          relVal: null,
+        })
+    );
+  });
+});
