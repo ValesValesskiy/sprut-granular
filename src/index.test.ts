@@ -1634,3 +1634,162 @@ test('17. Отслеживание позиции элемента: getOrderById
     );
   });
 });
+// ============================================================================
+// 18. Методы массива (push, pop, shift, unshift, splice, slice) и watchAdded / watchDeleted
+// ============================================================================
+test('18. Мутирующие методы массива (батч в одном тике) и подписки watchAdded / watchDeleted / watchUpdateDetails', ({
+  value,
+  event,
+  when,
+}) => {
+  const { sm } = createTestStore();
+
+  const items = sm.reactiveCell([
+    { id: 1, name: 'one' },
+    { id: 2, name: 'two' },
+    { id: 3, name: 'three' },
+  ]);
+
+  let addedRuns = 0;
+  const addedWatcher = sm.computedCell(() => {
+    addedRuns++;
+    return items.watchAdded();
+  });
+
+  let deletedRuns = 0;
+  const deletedWatcher = sm.computedCell(() => {
+    deletedRuns++;
+    return items.watchDeleted();
+  });
+
+  let detailsRuns = 0;
+  const detailsWatcher = sm.computedCell(() => {
+    detailsRuns++;
+    return items.watchUpdateDetails();
+  });
+
+  value(
+    'Начальное состояние getUpdateDetails и наблюдателей',
+    () => ({
+      syncDetails: items.getUpdateDetails(),
+      added: addedWatcher.get(),
+      deleted: deletedWatcher.get(),
+      details: detailsWatcher.get(),
+    }),
+    (v) =>
+      v.mustBeEquals('added=[1,2,3], deleted=[]', {
+        syncDetails: { added: Array.of(1, 2, 3), deleted: [] },
+        added: Array.of(1, 2, 3),
+        deleted: [],
+        details: { added: Array.of(1, 2, 3), deleted: [] },
+      })
+  );
+
+  event(
+    'arrayMethodsAndWatchers',
+    'Серия push/unshift/splice в одном тике, затем pop/shift и немутирующий sort для computed',
+    async ({ happend }) => {
+      // 1. В одном тике делаем unshift(0), push(4, 5) и splice(2, 1) (удаляем id=2)
+      const lenAfterUnshift = items.unshift({ id: 0, name: 'zero' });
+      const lenAfterPush = items.push(
+        { id: 4, name: 'four' },
+        { id: 5, name: 'five' }
+      );
+      const splicedOut = items.splice(2, 1);
+
+      // До микротаски current всё ещё не изменён
+      const syncIdsBeforeTick = items.get().map((x) => x.id);
+
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterBatch1 = {
+        lenAfterUnshift,
+        lenAfterPush,
+        splicedIds: splicedOut.map((x) => x.id),
+        syncIdsBeforeTick,
+        idsAfterTick: items.get().map((x) => x.id),
+        added: addedWatcher.get(),
+        deleted: deletedWatcher.get(),
+        details: detailsWatcher.get(),
+        runs: { addedRuns, deletedRuns, detailsRuns },
+      };
+
+      // 2. Только удаление через pop() и shift() в одном тике (added пуст -> addedWatcher молчит!)
+      const popped = items.pop();
+      const shifted = items.shift();
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterBatch2 = {
+        poppedId: popped?.id,
+        shiftedId: shifted?.id,
+        idsAfterPopShift: items.get().map((x) => x.id),
+        addedRunsAfterDeleteOnly: addedRuns,
+        deleted: deletedWatcher.get(),
+        details: detailsWatcher.get(),
+      };
+
+      // 3. Проверка slice() (как computed-ячейки) и немутирующего sort() на computed-массиве
+      const sliced = items.slice(0, 2);
+      const filtered = items.filter((x) => x.id >= 1);
+      const sortedComputed = filtered.toSorted((a, b) => b.id - a.id);
+
+      happend(true, {
+        afterBatch1,
+        afterBatch2,
+        slicedIds: sliced.get().map((x) => x.id),
+        sortedComputedIds: sortedComputed
+          ? sortedComputed.get().map((x) => x.id)
+          : [],
+        filteredUntouchedIds: filtered.get().map((x) => x.id),
+      });
+    },
+    { timeout: 500 }
+  );
+
+  when('arrayMethodsAndWatchers', ({ eventData, value: v }) => {
+    v(
+      'Батч unshift + push + splice выполнился за 1 коммит и вернул корректные значения',
+      () => eventData.afterBatch1,
+      (t) =>
+        t.mustBeEquals('ids=[0, 1, 3, 4, 5], added=[0, 4, 5], deleted=[2]', {
+          lenAfterUnshift: 4,
+          lenAfterPush: 6,
+          splicedIds: Array.of(2),
+          syncIdsBeforeTick: Array.of(1, 2, 3),
+          idsAfterTick: Array.of(0, 1, 3, 4, 5),
+          added: Array.of(0, 4, 5),
+          deleted: Array.of(2),
+          details: { added: Array.of(0, 4, 5), deleted: Array.of(2) },
+          runs: { addedRuns: 2, deletedRuns: 2, detailsRuns: 2 },
+        })
+    );
+    v(
+      'При pop() и shift() обновился watchDeleted, а watchAdded не дёрнулся',
+      () => eventData.afterBatch2,
+      (t) =>
+        t.mustBeEquals('popped=5, shifted=0, addedRuns остался 2', {
+          poppedId: 5,
+          shiftedId: 0,
+          idsAfterPopShift: Array.of(1, 3, 4),
+          addedRunsAfterDeleteOnly: 2,
+          deleted: Array.of(0, 5),
+          details: { added: [], deleted: Array.of(0, 5) },
+        })
+    );
+    v(
+      'slice() вернул computed-срез, а computed.sort() отсортировал копию без мутации исходного filtered',
+      () => [
+        eventData.slicedIds,
+        eventData.sortedComputedIds,
+        eventData.filteredUntouchedIds,
+      ],
+      (t) =>
+        t.mustBeEquals(
+          'slice=[1, 3], sorted=[4, 3, 1], filtered=[1, 3, 4]',
+          Array.of(Array.of(1, 3), Array.of(4, 3, 1), Array.of(1, 3, 4))
+        )
+    );
+  });
+});

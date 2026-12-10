@@ -7,6 +7,7 @@ type NoInferType<T> = [T][T extends any ? 0 : never];
 type BaseManagement = {
   isArray: () => boolean;
   isReactive: () => boolean;
+  isComputed: () => boolean;
   isAction: () => boolean;
   isEvent: () => boolean;
 };
@@ -84,6 +85,11 @@ type WhenArrayOptions = {
   isArray: true;
 };
 
+type ArrayLikeUpdateDetails = {
+  added: ArrayItemId[];
+  deleted: ArrayItemId[];
+};
+
 type ArrayDecorationManagement<
   Source extends { get: (...args: any[]) => any },
   Item,
@@ -148,7 +154,34 @@ type ArrayDecorationManagement<
       initialValue: Acc | (() => Acc)
     ): ComputedManagement<Acc>;
   };
-  sort: (sortHandler?: (a: Item, b: Item) => number) => void;
+  toSorted: Source extends ComputedManagement<Item[]>
+    ? (
+        sortHandler?: (a: Item, b: Item) => number
+      ) => ArrayDecorationManagement<ComputedManagement<Item[]>, Item>
+    : never;
+  sort: Source extends ReactiveManagement<Item[]>
+    ? (sortHandler?: (a: Item, b: Item) => number) => void
+    : never;
+  push: Source extends ReactiveManagement<Item[]>
+    ? (...items: Item[]) => number
+    : never;
+  pop: Source extends ReactiveManagement<Item[]> ? () => Item : never;
+  shift: Source extends ReactiveManagement<Item[]> ? () => Item : never;
+  unshift: Source extends ReactiveManagement<Item[]>
+    ? (...items: Item[]) => number
+    : never;
+  slice: (
+    start?: number,
+    end?: number
+  ) => ArrayDecorationManagement<ComputedManagement<Item[]>, Item>;
+  splice: Source extends ReactiveManagement<Item[]>
+    ? | ((start: number, deleteCount?: number) => Item[])
+      | ((start: number, deleteCount: number, ...items: Item[]) => Item[])
+    : never;
+  getUpdateDetails: () => ArrayLikeUpdateDetails;
+  watchUpdateDetails: () => ArrayLikeUpdateDetails;
+  watchAdded: () => ArrayItemId[];
+  watchDeleted: () => ArrayItemId[];
 };
 
 type ListenerManagement<T = any> =
@@ -363,6 +396,10 @@ export function createStateMachine({
       ArrayDecorationManagement<ComputedManagement<any[]>, any>
     > = new WeakMap();
     const sortedIds = new Map<ArrayItemId, number>();
+    const lastUpdateDetails: ArrayLikeUpdateDetails = {
+      added: [],
+      deleted: [],
+    };
 
     for (let i = 0; i < rawArray.length; i++) {
       const item = rawArray[i];
@@ -373,6 +410,7 @@ export function createStateMachine({
       idMapByIndex[i] = id;
 
       sortedIds.set(id, i);
+      lastUpdateDetails.added.push(id);
     }
 
     // Если усложнять функцию, то в ключах внутри getItemCellById нвдо дёргать будет management.getOrderById вместо прямого доступа к sortedIds
@@ -381,12 +419,10 @@ export function createStateMachine({
     management.getComputedOrderByIdRelative = (id) => {
       const getNeighbors = () => {
         const idx = sortedIds.get(id);
-        if (idx === undefined) return [null, null, false];
-        return [
-          idMapByIndex[idx - 1] ?? null,
-          idMapByIndex[idx + 1] ?? null,
-          true,
-        ];
+
+        if (idx === undefined) return [];
+
+        return [idMapByIndex[idx - 1] ?? null, idMapByIndex[idx + 1] ?? null];
       };
 
       management.get(getNeighbors);
@@ -395,6 +431,7 @@ export function createStateMachine({
 
     management.getComputedOrderById = (id) => {
       management.get(() => [sortedIds.get(id)]);
+
       return sortedIds.get(id) ?? null;
     };
 
@@ -511,6 +548,7 @@ export function createStateMachine({
       const forChache = computedCell(
         () => {
           const val = management.get();
+
           return isAwaitingSymbol(val) ? ([] as any) : val.map(mapHandler);
         },
         {
@@ -535,6 +573,7 @@ export function createStateMachine({
       const forChache = computedCell(
         () => {
           const val = management.get();
+
           return isAwaitingSymbol(val)
             ? ([] as any)
             : val.filter(filterHandler);
@@ -563,6 +602,7 @@ export function createStateMachine({
     ) => {
       return computedCell(() => {
         const val = management.get();
+
         return isAwaitingSymbol(val)
           ? ([] as any)
           : val.reduce(
@@ -572,31 +612,172 @@ export function createStateMachine({
       }, options);
     }) as any;
 
-    management.sort = (sortHandler) => {
-      const array = getRawArray();
-      let isChanged = false;
+    management.slice = (start, end) => {
+      return computedCell<Item>(
+        () => {
+          const val = management.get();
 
-      array.sort(sortHandler);
-
-      for (let i = 0; i < array.length; i++) {
-        const itemId = getListCellId(array[i], i, array);
-
-        if (i !== sortedIds.get(itemId)) {
-          sortedIds.set(itemId, i);
-          idMapByIndex[i] = itemId;
-
-          isChanged = true;
+          if (isAwaitingSymbol(val)) {
+            return [] as any;
+          } else {
+            return val.slice(start, end);
+          }
+        },
+        {
+          getListCellId: getListCellId as any,
+          getListCellKey,
+          isArray: true,
         }
-      }
+      );
+    };
 
-      if (isChanged) {
-        triggerSubscribers(
-          subs,
-          management as unknown as AnyReadableCell,
-          array,
-          cellId
+    if (management.isComputed()) {
+      management.toSorted = (sortHandler) => {
+        return computedCell(
+          () => {
+            const val = management.get();
+
+            if (isAwaitingSymbol(val)) {
+              return [] as any;
+            } else {
+              const result = [...(val as Item[])];
+
+              result.sort(sortHandler);
+
+              return result;
+            }
+          },
+          {
+            getListCellId: getListCellId as any,
+            getListCellKey,
+            isArray: true,
+          }
         );
-      }
+      };
+    }
+
+    if (!management.isComputed()) {
+      management.sort = (sortHandler) => {
+        lastUpdateDetails.added.length = 0;
+        lastUpdateDetails.deleted.length = 0;
+
+        const array = getRawArray();
+        let isChanged = false;
+
+        array.sort(sortHandler);
+
+        for (let i = 0; i < array.length; i++) {
+          const itemId = getListCellId(array[i], i, array);
+
+          if (i !== sortedIds.get(itemId)) {
+            sortedIds.set(itemId, i);
+            idMapByIndex[i] = itemId;
+
+            isChanged = true;
+          }
+        }
+
+        if (isChanged) {
+          triggerSubscribers(
+            subs,
+            management as unknown as AnyReadableCell,
+            array,
+            cellId
+          );
+        }
+      };
+
+      management.push = (...items: Item[]) => {
+        let newLength = 0;
+
+        management.set((current, pending) => {
+          pending.push(...items);
+
+          newLength = pending.length;
+
+          return pending;
+        });
+
+        return newLength;
+      };
+
+      management.pop = () => {
+        let result: Item;
+
+        management.set((current, pending) => {
+          result = pending.pop();
+
+          return pending;
+        });
+
+        return result!;
+      };
+
+      management.shift = () => {
+        let result: Item;
+
+        management.set((current, pending) => {
+          result = pending.shift();
+
+          return pending;
+        });
+
+        return result!;
+      };
+
+      management.unshift = (...items: Item[]) => {
+        let newLength = 0;
+
+        management.set((current, pending) => {
+          newLength = pending.unshift(...items);
+
+          return pending;
+        });
+
+        return newLength;
+      };
+
+      management.splice = (startCount, deleteCount, ...items) => {
+        let deletedItems;
+
+        management.set((current, pending) => {
+          deletedItems = pending.splice(startCount, deleteCount, ...items);
+
+          return pending;
+        });
+
+        return deletedItems!;
+      };
+    }
+
+    management.getUpdateDetails = () => {
+      const { added, deleted } = lastUpdateDetails;
+
+      return { added: [...added], deleted: [...deleted] };
+    };
+
+    let addedVersion = 0;
+    let deletedVersion = 0;
+
+    management.watchAdded = () => {
+      management.get(() => [addedVersion]);
+
+      return [...lastUpdateDetails.added];
+    };
+
+    management.watchDeleted = () => {
+      management.get(() => [deletedVersion]);
+
+      return [...lastUpdateDetails.deleted];
+    };
+
+    management.watchUpdateDetails = (): ArrayLikeUpdateDetails => {
+      management.get(() => [addedVersion, deletedVersion]);
+
+      return {
+        added: [...lastUpdateDetails.added],
+        deleted: [...lastUpdateDetails.deleted],
+      };
     };
 
     management.isArray = positiveCheck;
@@ -611,7 +792,12 @@ export function createStateMachine({
 
         mapById = {};
         idMapByIndex = {};
+
+        const prevIds = new Set(sortedIds.keys());
         sortedIds.clear();
+
+        lastUpdateDetails.added.length = 0;
+        lastUpdateDetails.deleted.length = 0;
 
         for (let i = 0; i < array.length; i++) {
           const item = array[i];
@@ -621,12 +807,23 @@ export function createStateMachine({
           mapById[id] = item;
           idMapByIndex[i] = id;
 
-          if (prevCellMapById[id]) {
-            cellMapById[id] = prevCellMapById[id];
+          if (prevIds.has(id)) {
+            if (prevCellMapById[id]) {
+              cellMapById[id] = prevCellMapById[id];
+            }
+
+            prevIds.delete(id);
+          } else {
+            lastUpdateDetails.added.push(id);
           }
 
           sortedIds.set(id, i);
         }
+
+        lastUpdateDetails.deleted.push(...prevIds);
+
+        if (lastUpdateDetails.added.length > 0) addedVersion++;
+        if (lastUpdateDetails.deleted.length > 0) deletedVersion++;
       },
     };
   }
@@ -708,6 +905,12 @@ export function createStateMachine({
     let preNotifyArray:
       ReturnType<typeof decorateLikeArray>['preNotify'] | null = null;
 
+    management.isComputed = negativeCheck;
+    management.isArray = () => likeArray;
+    management.isReactive = positiveCheck;
+    management.isAction = negativeCheck;
+    management.isEvent = negativeCheck;
+
     management.get = (getComparableKeys?: GetComparableKeys<T>) => {
       manageGetterComparableKeys(getComparableKeys, current, management);
 
@@ -725,6 +928,10 @@ export function createStateMachine({
 
     management.set = (v, behavior) => {
       if (v instanceof Function) {
+        if (likeArray && pending === current) {
+          pending = [...(current as any[])] as T;
+        }
+
         v = v(current, pending);
       }
 
@@ -773,10 +980,6 @@ export function createStateMachine({
     }
 
     management.hushGet = () => (isAwaiting<T>(current) ? awaiting : current);
-    management.isArray = () => likeArray;
-    management.isReactive = positiveCheck;
-    management.isAction = negativeCheck;
-    management.isEvent = negativeCheck;
 
     return management;
   }
@@ -848,6 +1051,12 @@ export function createStateMachine({
     let likeArray = false;
     let preNotifyArray:
       ReturnType<typeof decorateLikeArray>['preNotify'] | null = null;
+
+    management.isComputed = positiveCheck;
+    management.isArray = () => likeArray;
+    management.isReactive = positiveCheck;
+    management.isAction = negativeCheck;
+    management.isEvent = negativeCheck;
 
     let thisStackData: Stack['data'];
 
@@ -1040,10 +1249,6 @@ export function createStateMachine({
     }
 
     management.hushGet = () => (isAwaiting(current) ? awaiting : current);
-    management.isArray = () => likeArray;
-    management.isReactive = positiveCheck;
-    management.isAction = negativeCheck;
-    management.isEvent = negativeCheck;
 
     return management;
   }
@@ -1169,6 +1374,7 @@ export function createStateMachine({
 
     management.isReactive = positiveCheck;
 
+    management.isComputed = negativeCheck;
     management.isArray = negativeCheck;
     management.isAction = positiveCheck;
     management.isEvent = negativeCheck;
@@ -1260,6 +1466,7 @@ export function createStateMachine({
 
     management.isArray = negativeCheck;
 
+    management.isComputed = negativeCheck;
     management.isReactive = positiveCheck;
     management.isAction = negativeCheck;
     management.isEvent = positiveCheck;
