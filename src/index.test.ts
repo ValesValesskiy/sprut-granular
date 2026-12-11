@@ -2,6 +2,7 @@ import { TaskManager } from 'sprut-loop';
 
 import { createStateMachine, awaiting, keyDescriptor } from '../src';
 
+// Переделать на планировщик, самый высокий приоритет. После того как реализую откладывание тасок в планировщике, а не в грануляре(scheduleTask())
 const flushMicrotasks = () =>
   new Promise<void>((resolve) => queueMicrotask(resolve));
 
@@ -1491,9 +1492,9 @@ test('16. Комбинация двух pipe в одном computed и обща�
   });
 });
 // ============================================================================
-// 17. Реактивный порядок элементов: getOrderById, getComputedOrderById и getComputedOrderByIdRelative
+// 17. Реактивный порядок элементов: getOrderById, watchOrderById и watchOrderByIdRelativeNeighbors
 // ============================================================================
-test('17. Отслеживание позиции элемента: getOrderById, getComputedOrderById и getComputedOrderByIdRelative', ({
+test('17. Отслеживание позиции элемента: getOrderById, watchOrderById и watchOrderByIdRelativeNeighbors', ({
   value,
   event,
   when,
@@ -1510,13 +1511,13 @@ test('17. Отслеживание позиции элемента: getOrderById
   let absRunsC = 0;
   const absOrderC = sm.computedCell(() => {
     absRunsC++;
-    return items.getComputedOrderById('c');
+    return items.watchOrderById('c');
   });
 
   let relRunsC = 0;
   const relOrderC = sm.computedCell(() => {
     relRunsC++;
-    return items.getComputedOrderByIdRelative('c');
+    return items.watchOrderByIdRelativeNeighbors('c');
   });
 
   value(
@@ -1530,6 +1531,7 @@ test('17. Отслеживание позиции элемента: getOrderById
     ],
     (v) => v.mustBeEquals('индекс 2 и по 1 запуску', [2, 2, 2, 1, 1])
   );
+
   event(
     'orderTrackingFlow',
     'Вставка в начало (меняется индекс, но не соседи), затем перестановка соседей и удаление',
@@ -1574,7 +1576,7 @@ test('17. Отслеживание позиции элемента: getOrderById
         relRuns: relRunsC,
       };
 
-      // 3. Удаляем элемент 'c' из массива -> оба должны вернуть null
+      // 3. Удаляем элемент 'c' из массива -> все должны вернуть null
       items.set([
         { id: 'x', label: 'X' },
         { id: 'a', label: 'A' },
@@ -1599,7 +1601,7 @@ test('17. Отслеживание позиции элемента: getOrderById
 
   when('orderTrackingFlow', ({ eventData, value: v }) => {
     v(
-      'При вставке в начало absOrder обновился на 3, а relOrder (соседи b и d) не дёрнулся',
+      'При вставке в начало watchOrderById обновился на 3, а watchOrderByIdRelativeNeighbors (соседи b и d) не дёрнулся',
       () => eventData.afterPrepend,
       (t) =>
         t.mustBeEquals('abs=3 (2 запуска), rel=2 (1 запуск)', {
@@ -1790,6 +1792,872 @@ test('18. Мутирующие методы массива (батч в одно
           'slice=[1, 3], sorted=[4, 3, 1], filtered=[1, 3, 4]',
           Array.of(Array.of(1, 3), Array.of(4, 3, 1), Array.of(1, 3, 4))
         )
+    );
+  });
+});
+// ============================================================================
+// 19. Реактивный список ID (watchSortedIds) и двусторонний маппинг index <-> id
+// ============================================================================
+test('19. watchSortedIds, getIdByIndex и watchIdByIndex (включая awaiting и выход за границы)', ({
+  value,
+  event,
+  when,
+}) => {
+  const { sm } = createTestStore();
+
+  const items = sm.reactiveCell([
+    { id: 'u1', name: 'Alice', rank: 2 },
+    { id: 'u2', name: 'Bob', rank: 1 },
+    { id: 'u3', name: 'Charlie', rank: 3 },
+  ]);
+
+  let sortedIdsRuns = 0;
+  const sortedIdsWatcher = sm.computedCell(() => {
+    sortedIdsRuns++;
+    return items.watchSortedIds();
+  });
+
+  let idAt0Runs = 0;
+  const idAt0Watcher = sm.computedCell(() => {
+    idAt0Runs++;
+    return items.watchIdByIndex(0);
+  });
+
+  let idAt2Runs = 0;
+  const idAt2Watcher = sm.computedCell(() => {
+    idAt2Runs++;
+    return items.watchIdByIndex(2);
+  });
+
+  // Проверка поведения watchSortedIds на awaiting-массиве
+  let resolveAsyncArr!: (v: Array<{ id: string }>) => void;
+  const asyncArr = sm.computedCell(
+    () =>
+      sm.pipe<Array<{ id: string }>>((put) => {
+        resolveAsyncArr = put;
+      }),
+    { isArray: true }
+  );
+
+  value(
+    'Начальные значения watchSortedIds, getIdByIndex, watchIdByIndex и awaiting-массива',
+    () => ({
+      sortedIds: sortedIdsWatcher.get(),
+      syncId0: items.getIdByIndex(0),
+      syncIdOut: items.getIdByIndex(99),
+      watchId0: idAt0Watcher.get(),
+      watchId2: idAt2Watcher.get(),
+      awaitingSortedIds: asyncArr.watchSortedIds(),
+    }),
+    (v) =>
+      v.mustBeEquals('исходный порядок [u1, u2, u3] и awaiting -> []', {
+        sortedIds: ['u1', 'u2', 'u3'],
+        syncId0: 'u1',
+        syncIdOut: null,
+        watchId0: 'u1',
+        watchId2: 'u3',
+        awaitingSortedIds: [],
+      })
+  );
+
+  event(
+    'sortedIdsAndIndexMappingFlow',
+    'Мутация данных без смены порядка, сортировка, укорачивание массива и резолв awaiting',
+    async ({ happend }) => {
+      // 1. Меняем только поле name у u1, сохраняя состав и порядок -> watchSortedIds и watchIdByIndex НЕ должны дёрнуться!
+      const current = items.get();
+      items.set([
+        { id: 'u1', name: 'Alice_Updated', rank: 2 },
+        current[1],
+        current[2],
+      ]);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterDataOnlyMutation = {
+        sortedIdsRuns,
+        idAt0Runs,
+        idAt2Runs,
+      };
+
+      // 2. Сортируем по rank: порядок становится ['u2', 'u1', 'u3']
+      // На индексе 0 теперь 'u2' (idAt0Watcher срабатывает), а на индексе 2 остался 'u3' (idAt2Watcher молчит!)
+      items.sort((a, b) => a.rank - b.rank);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterSort = {
+        sortedIds: sortedIdsWatcher.get(),
+        sortedIdsRuns,
+        watchId0: idAt0Watcher.get(),
+        idAt0Runs,
+        watchId2: idAt2Watcher.get(),
+        idAt2Runs,
+        syncId1: items.getIdByIndex(1),
+        orderOfU2: items.getOrderById('u2'),
+      };
+
+      // 3. Укорачиваем массив до 2 элементов -> индекс 2 выходит за границы и должен вернуть null
+      items.set([
+        { id: 'u2', name: 'Bob', rank: 1 },
+        { id: 'u1', name: 'Alice_Updated', rank: 2 },
+      ]);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterShrink = {
+        sortedIds: sortedIdsWatcher.get(),
+        watchId2: idAt2Watcher.get(),
+        idAt2Runs,
+        syncId2: items.getIdByIndex(2),
+      };
+
+      // 4. Резолвим асинхронный массив -> watchSortedIds должен вернуть актуальные id
+      resolveAsyncArr([{ id: 'async_1' }, { id: 'async_2' }]);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      happend(true, {
+        afterDataOnlyMutation,
+        afterSort,
+        afterShrink,
+        resolvedAsyncIds: asyncArr.watchSortedIds(),
+      });
+    },
+    { timeout: 500 }
+  );
+
+  when('sortedIdsAndIndexMappingFlow', ({ eventData, value: v }) => {
+    v(
+      'Обновление внутренних полей элемента без смены порядка не разбудило watchSortedIds и watchIdByIndex',
+      () => eventData.afterDataOnlyMutation,
+      (t) =>
+        t.mustBeEquals('все счётчики остались равны 1', {
+          sortedIdsRuns: 1,
+          idAt0Runs: 1,
+          idAt2Runs: 1,
+        })
+    );
+    v(
+      'После sort() обновились watchSortedIds и watchIdByIndex(0), а watchIdByIndex(2) промолчал',
+      () => eventData.afterSort,
+      (t) =>
+        t.mustBeEquals('порядок [u2, u1, u3], idAt0Runs=2, idAt2Runs=1', {
+          sortedIds: ['u2', 'u1', 'u3'],
+          sortedIdsRuns: 2,
+          watchId0: 'u2',
+          idAt0Runs: 2,
+          watchId2: 'u3',
+          idAt2Runs: 1,
+          syncId1: 'u1',
+          orderOfU2: 0,
+        })
+    );
+    v(
+      'При сжатии массива watchIdByIndex(2) и getIdByIndex(2) вернули null',
+      () => eventData.afterShrink,
+      (t) =>
+        t.mustBeEquals('sortedIds=[u2, u1], index 2 -> null (2 запуска)', {
+          sortedIds: ['u2', 'u1'],
+          watchId2: null,
+          idAt2Runs: 2,
+          syncId2: null,
+        })
+    );
+    v(
+      'После резолва awaiting-массива watchSortedIds вернул список его ID',
+      () => eventData.resolvedAsyncIds,
+      (t) => t.mustBeEquals('["async_1", "async_2"]', ['async_1', 'async_2'])
+    );
+  });
+});
+// ============================================================================
+// 20. Граничные случаи watchSortedIds / watchIdByIndex:
+//     no-op sort(), перестановка через set() без смены состава и кастомный getListCellId
+// ============================================================================
+test('20. No-op sort(), перестановка элементов через set() и кастомный getListCellId', ({
+  value,
+  event,
+  when,
+}) => {
+  const { sm } = createTestStore();
+
+  // Массив без поля id — используем кастомный getListCellId
+  const list = sm.reactiveCell(
+    [
+      { key: 'alpha', weight: 1 },
+      { key: 'beta', weight: 2 },
+      { key: 'gamma', weight: 3 },
+    ],
+    {
+      getListCellId: (item) => item.key,
+    }
+  );
+
+  let sortedIdsRuns = 0;
+  const sortedIds = sm.computedCell(() => {
+    sortedIdsRuns++;
+    return list.watchSortedIds();
+  });
+
+  let index1Runs = 0;
+  const idAt1 = sm.computedCell(() => {
+    index1Runs++;
+    return list.watchIdByIndex(1);
+  });
+
+  value(
+    'Начальное состояние с кастомным getListCellId',
+    () => ({
+      sortedIds: sortedIds.get(),
+      idAt1: idAt1.get(),
+      syncOrderBeta: list.getOrderById('beta'),
+      syncId2: list.getIdByIndex(2),
+    }),
+    (v) =>
+      v.mustBeEquals('["alpha", "beta", "gamma"], idAt1="beta"', {
+        sortedIds: ['alpha', 'beta', 'gamma'],
+        idAt1: 'beta',
+        syncOrderBeta: 1,
+        syncId2: 'gamma',
+      })
+  );
+
+  event(
+    'edgeOrderFlow',
+    'No-op сортировка (порядок не меняется), затем перестановка тех же элементов через set()',
+    async ({ happend }) => {
+      // 1. Сортируем в том же порядке (1, 2, 3) -> реальный порядок не меняется
+      list.sort((a, b) => a.weight - b.weight);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterNoOpSort = {
+        sortedIds: sortedIds.get(),
+        idAt1: idAt1.get(),
+        index1Runs,
+      };
+
+      // 2. Переставляем элементы местами через set() без добавления/удаления элементов:
+      // ['gamma', 'alpha', 'beta']
+      const [alpha, beta, gamma] = list.get();
+      list.set([gamma, alpha, beta]);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterReorderViaSet = {
+        sortedIds: sortedIds.get(),
+        sortedIdsRuns,
+        idAt1: idAt1.get(),
+        index1Runs,
+        orderGamma: list.getOrderById('gamma'),
+        orderBeta: list.getOrderById('beta'),
+      };
+
+      happend(true, {
+        afterNoOpSort,
+        afterReorderViaSet,
+      });
+    },
+    { timeout: 500 }
+  );
+
+  when('edgeOrderFlow', ({ eventData, value: v }) => {
+    v(
+      'При сортировке, не меняющей порядок, watchIdByIndex(1) не сработал вхолостую',
+      () => eventData.afterNoOpSort,
+      (t) =>
+        t.mustBeEquals('index1Runs=1, idAt1="beta"', {
+          sortedIds: ['alpha', 'beta', 'gamma'],
+          idAt1: 'beta',
+          index1Runs: 1,
+        })
+    );
+    v(
+      'При перестановке существующих элементов через set() watchSortedIds и watchIdByIndex обновились',
+      () => eventData.afterReorderViaSet,
+      (t) =>
+        t.mustBeEquals(
+          'новый порядок ["gamma", "alpha", "beta"], idAt1="alpha"',
+          {
+            sortedIds: ['gamma', 'alpha', 'beta'],
+            sortedIdsRuns: 2,
+            idAt1: 'alpha',
+            index1Runs: 2,
+            orderGamma: 0,
+            orderBeta: 2,
+          }
+        )
+    );
+  });
+});
+// ============================================================================
+// 21. watchSortedIds и watchIdByIndex на производных computed-массивах
+//     (.filter -> .map -> .slice -> .toSorted) и реакция actionCell
+// ============================================================================
+test('21. watchSortedIds и watchIdByIndex в computed-цепочках (.filter, .map, .slice, .toSorted) и actionCell', ({
+  value,
+  event,
+  when,
+}) => {
+  const { sm } = createTestStore();
+
+  const tasks = sm.reactiveCell([
+    { id: 't1', active: true, priority: 3 },
+    { id: 't2', active: false, priority: 1 },
+    { id: 't3', active: true, priority: 2 },
+    { id: 't4', active: true, priority: 4 },
+  ]);
+
+  const activeTasks = tasks.filter((t) => t.active);
+  const sortedActive = activeTasks.toSorted((a, b) => a.priority - b.priority);
+  const topTwoLabels = sortedActive
+    .slice(0, 2)
+    .map((t) => ({ id: t.id, title: `#${t.id}` }));
+
+  let sortedActiveIdsRuns = 0;
+  const sortedActiveIds = sm.computedCell(() => {
+    sortedActiveIdsRuns++;
+    return sortedActive.watchSortedIds();
+  });
+
+  let topFirstIdRuns = 0;
+  const topFirstId = sm.computedCell(() => {
+    topFirstIdRuns++;
+    return topTwoLabels.watchIdByIndex(0);
+  });
+
+  const actionSnapshots: string[] = [];
+  const syncDomListAction = sm.actionCell(() => {
+    const ids = sortedActive.watchSortedIds();
+    const leader = topTwoLabels.watchIdByIndex(0);
+    actionSnapshots.push(`${ids.join(',')}|leader=${leader}`);
+  });
+  syncDomListAction(); // init: 't3,t1,t4|leader=t3'
+
+  value(
+    'Начальное состояние производных массивов и actionCell',
+    () => ({
+      sortedActiveIds: sortedActiveIds.get(),
+      topFirstId: topFirstId.get(),
+      actionSnapshots: [...actionSnapshots],
+    }),
+    (v) =>
+      v.mustBeEquals('отсортированные активные [t3, t1, t4], лидер t3', {
+        sortedActiveIds: ['t3', 't1', 't4'],
+        topFirstId: 't3',
+        actionSnapshots: ['t3,t1,t4|leader=t3'],
+      })
+  );
+
+  event(
+    'derivedArraysOrderFlow',
+    'Активация t2 с приоритетом 1 (меняет порядок и лидера), затем изменение приоритета у неактивного t2',
+    async ({ happend }) => {
+      // 1. Делаем t2 активным (priority=1) -> попадает в начало sortedActive и становится лидером в slice(0, 2)
+      tasks.set([
+        { id: 't1', active: true, priority: 3 },
+        { id: 't2', active: true, priority: 1 },
+        { id: 't3', active: true, priority: 2 },
+        { id: 't4', active: true, priority: 4 },
+      ]);
+      await flushMicrotasks();
+      await flushMicrotasks();
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterActivateT2 = {
+        sortedActiveIds: sortedActiveIds.get(),
+        sortedActiveIdsRuns,
+        topFirstId: topFirstId.get(),
+        topFirstIdRuns,
+        actionSnapshots: [...actionSnapshots],
+      };
+
+      // 2. Выключаем t2 обратно и меняем priority у t4 с 4 на 1 -> порядок активных становится [t4, t3, t1]
+      tasks.set([
+        { id: 't1', active: true, priority: 3 },
+        { id: 't2', active: false, priority: 1 },
+        { id: 't3', active: true, priority: 2 },
+        { id: 't4', active: true, priority: 1 },
+      ]);
+      await flushMicrotasks();
+      await flushMicrotasks();
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterReorderActive = {
+        sortedActiveIds: sortedActiveIds.get(),
+        topFirstId: topFirstId.get(),
+        lastActionSnapshot: actionSnapshots[actionSnapshots.length - 1],
+      };
+
+      happend(true, {
+        afterActivateT2,
+        afterReorderActive,
+      });
+    },
+    { timeout: 500 }
+  );
+
+  when('derivedArraysOrderFlow', ({ eventData, value: v }) => {
+    v(
+      'Активация t2 перестроила .filter -> .toSorted -> .slice -> .map и уведомила actionCell',
+      () => eventData.afterActivateT2,
+      (t) =>
+        t.mustBeEquals('порядок [t2, t3, t1, t4], лидер t2', {
+          sortedActiveIds: ['t2', 't3', 't1', 't4'],
+          sortedActiveIdsRuns: 2,
+          topFirstId: 't2',
+          topFirstIdRuns: 2,
+          actionSnapshots: ['t3,t1,t4|leader=t3', 't2,t3,t1,t4|leader=t2'],
+        })
+    );
+    v(
+      'Деактивация t2 и поднятие приоритета t4 перестроили порядок на [t4, t3, t1] и сменили лидера на t4',
+      () => eventData.afterReorderActive,
+      (t) =>
+        t.mustBeEquals('порядок [t4, t3, t1], лидер t4', {
+          sortedActiveIds: ['t4', 't3', 't1'],
+          topFirstId: 't4',
+          lastActionSnapshot: 't4,t3,t1|leader=t4',
+        })
+    );
+  });
+});
+// ============================================================================
+// 22. Полная очистка массива в [] и повторное наполнение с нуля:
+//     watchSortedIds, getSortedIds, watchIdByIndex и order-методы
+// ============================================================================
+test('22. Полная очистка массива в [] и повторное наполнение: watchSortedIds, watchIdByIndex и order-методы', ({
+  value,
+  event,
+  when,
+}) => {
+  const { sm } = createTestStore();
+
+  const items = sm.reactiveCell([
+    { id: 'k1', val: 1 },
+    { id: 'k2', val: 2 },
+  ]);
+
+  let sortedIdsRuns = 0;
+  const sortedIdsWatcher = sm.computedCell(() => {
+    sortedIdsRuns++;
+    return items.watchSortedIds();
+  });
+
+  let id0Runs = 0;
+  const id0Watcher = sm.computedCell(() => {
+    id0Runs++;
+    return items.watchIdByIndex(0);
+  });
+
+  let orderK1Runs = 0;
+  const orderK1Watcher = sm.computedCell(() => {
+    orderK1Runs++;
+    return items.watchOrderById('k1');
+  });
+
+  let relOrderK1Runs = 0;
+  const relOrderK1Watcher = sm.computedCell(() => {
+    relOrderK1Runs++;
+    return items.watchOrderByIdRelativeNeighbors('k1');
+  });
+
+  value(
+    'Начальное состояние до очистки',
+    () => ({
+      sortedIds: sortedIdsWatcher.get(),
+      syncSortedIds: items.getSortedIds(),
+      id0: id0Watcher.get(),
+      orderK1: orderK1Watcher.get(),
+      relOrderK1: relOrderK1Watcher.get(),
+    }),
+    (v) =>
+      v.mustBeEquals('["k1", "k2"], id0="k1", orderK1=0', {
+        sortedIds: ['k1', 'k2'],
+        syncSortedIds: ['k1', 'k2'],
+        id0: 'k1',
+        orderK1: 0,
+        relOrderK1: 0,
+      })
+  );
+
+  event(
+    'clearAndRefillFlow',
+    'Очистка массива в [], проверка no-op повторного set([]), затем наполнение новыми элементами и возврат k1',
+    async ({ happend }) => {
+      // 1. Полностью очищаем массив в []
+      items.set([]);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterClear = {
+        sortedIds: sortedIdsWatcher.get(),
+        syncSortedIds: items.getSortedIds(),
+        sortedIdsRuns,
+        id0: id0Watcher.get(),
+        id0Runs,
+        orderK1: orderK1Watcher.get(),
+        relOrderK1: relOrderK1Watcher.get(),
+      };
+
+      // 2. Повторно передаём новый пустой массив [] -> счётчики не должны расти вхолостую
+      items.set([]);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterSecondEmptySet = {
+        sortedIdsRuns,
+        id0Runs,
+      };
+
+      // 3. Наполняем массив заново: сначала новым элементом k3, затем возвращаем k1
+      items.set([
+        { id: 'k3', val: 3 },
+        { id: 'k1', val: 10 },
+      ]);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterRefill = {
+        sortedIds: sortedIdsWatcher.get(),
+        syncSortedIds: items.getSortedIds(),
+        id0: id0Watcher.get(),
+        orderK1: orderK1Watcher.get(),
+        relOrderK1: relOrderK1Watcher.get(),
+      };
+
+      happend(true, {
+        afterClear,
+        afterSecondEmptySet,
+        afterRefill,
+      });
+    },
+    { timeout: 500 }
+  );
+
+  when('clearAndRefillFlow', ({ eventData, value: v }) => {
+    v(
+      'После очистки в [] watchSortedIds=[], watchIdByIndex(0)=null, orderK1=null',
+      () => eventData.afterClear,
+      (t) =>
+        t.mustBeEquals('все коллекции пусты, индексы null', {
+          sortedIds: [],
+          syncSortedIds: [],
+          sortedIdsRuns: 2,
+          id0: null,
+          id0Runs: 2,
+          orderK1: null,
+          relOrderK1: null,
+        })
+    );
+    v(
+      'Повторный set([]) для уже пустого массива не вызвал лишних пересчётов',
+      () => eventData.afterSecondEmptySet,
+      (t) =>
+        t.mustBeEquals('счётчики остались равны 2', {
+          sortedIdsRuns: 2,
+          id0Runs: 2,
+        })
+    );
+    v(
+      'После повторного наполнения массива все наблюдатели ожили с актуальными значениями',
+      () => eventData.afterRefill,
+      (t) =>
+        t.mustBeEquals('["k3", "k1"], id0="k3", orderK1=1', {
+          sortedIds: ['k3', 'k1'],
+          syncSortedIds: ['k3', 'k1'],
+          id0: 'k3',
+          orderK1: 1,
+          relOrderK1: 1,
+        })
+    );
+  });
+});
+// ============================================================================
+// 23. Стресс-тест списка (1 000 элементов): точечная мутация строки и Swap
+//     с проверкой отсутствия лишних пересчётов watchSortedIds и соседних ячеек
+// ============================================================================
+test('23. Стресс-тест 1 000 элементов: точечное обновление строки и Swap двух позиций', ({
+  event,
+  when,
+}) => {
+  const { sm } = createTestStore();
+  const COUNT = 1000;
+
+  const initialRows = Array.from({ length: COUNT }, (_, i) => ({
+    id: `row_${i}`,
+    label: `Item ${i}`,
+    score: i,
+  }));
+
+  const rows = sm.reactiveCell(initialRows);
+
+  let sortedIdsRuns = 0;
+  const sortedIds = sm.computedCell(() => {
+    sortedIdsRuns++;
+    return rows.watchSortedIds();
+  });
+
+  // Создаём 1000 точечных ячеек по ID (имитация 1000 смонтированных строк listRender)
+  let itemComputes = 0;
+  const itemViews = initialRows.map((row) => {
+    const cell = rows.getItemCellById(row.id);
+    return sm.computedCell(() => {
+      itemComputes++;
+      return cell.get()?.label;
+    });
+  });
+
+  // Подписываемся watchIdByIndex на две позиции, которые будем менять местами (1 и 998)
+  let slot1Runs = 0;
+  const slot1Id = sm.computedCell(() => {
+    slot1Runs++;
+    return rows.watchIdByIndex(1);
+  });
+
+  let slot500Runs = 0;
+  const slot500Id = sm.computedCell(() => {
+    slot500Runs++;
+    return rows.watchIdByIndex(500);
+  });
+
+  // Прогрев
+  sortedIds.get();
+  itemViews.forEach((v) => v.get());
+  slot1Id.get();
+  slot500Id.get();
+
+  sortedIdsRuns = 0;
+  itemComputes = 0;
+  slot1Runs = 0;
+  slot500Runs = 0;
+
+  event(
+    'stressList1000Flow',
+    'Обновление 1 элемента из 1000, затем Swap элементов 1 и 998 на 1000 смонтированных ячейках',
+    async ({ happend, eventTesting }) => {
+      // 1. Точечное обновление текста только у row_500 (состав и порядок не меняются)
+      rows.set((current) => {
+        const next = [...current];
+        next[500] = { ...next[500], label: 'Item 500 UPDATED' };
+        return next;
+      });
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterSingleRowUpdate = {
+        sortedIdsRuns,
+        itemComputes,
+        slot1Runs,
+        slot500Runs,
+        updatedLabel: itemViews[500].get(),
+      };
+
+      // 2. Swap строк на позициях 1 и 998 (имитация JS Framework Benchmark Swap Rows)
+      rows.set((current) => {
+        const next = [...current];
+        const tmp = next[1];
+        next[1] = next[998];
+        next[998] = tmp;
+        return next;
+      });
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      eventTesting.mustBeFasterThan(150);
+
+      happend(true, {
+        afterSingleRowUpdate,
+        afterSwap: {
+          sortedIdsRuns,
+          itemComputes,
+          slot1Runs,
+          slot500Runs,
+          newSlot1Id: slot1Id.get(),
+          orderOfRow1: rows.getOrderById('row_1'),
+          orderOfRow998: rows.getOrderById('row_998'),
+        },
+      });
+    },
+    { timeout: 1000 }
+  );
+
+  when('stressList1000Flow', ({ eventData, value: v }) => {
+    v(
+      'Обновление 1 строки из 1000 пересчитало ровно 1 ячейку и не разбудило watchSortedIds',
+      () => eventData.afterSingleRowUpdate,
+      (t) =>
+        t.mustBeEquals('sortedIdsRuns=0, itemComputes=1', {
+          sortedIdsRuns: 0,
+          itemComputes: 1,
+          slot1Runs: 0,
+          slot500Runs: 0,
+          updatedLabel: 'Item 500 UPDATED',
+        })
+    );
+    v(
+      'Swap строк 1 и 998 обновил watchSortedIds и slot1, но не пересчитал ни одну из 1000 ячеек данных',
+      () => eventData.afterSwap,
+      (t) =>
+        t.mustBeEquals(
+          'itemComputes остался 1, sortedIdsRuns=1, slot1="row_998"',
+          {
+            sortedIdsRuns: 1,
+            itemComputes: 1,
+            slot1Runs: 1,
+            slot500Runs: 0,
+            newSlot1Id: 'row_998',
+            orderOfRow1: 998,
+            orderOfRow998: 1,
+          }
+        )
+    );
+  });
+});
+// ============================================================================
+// 24. Стресс-тест 1 000 элементов: мутирующий .sort(), массовое удаление 100 строк
+//     и полная очистка (имитация JS Framework Benchmark Clear Rows)
+// ============================================================================
+test('24. Стресс-тест 1 000 элементов: .sort() на месте, удаление 100 строк и полная очистка', ({
+  event,
+  when,
+}) => {
+  const { sm } = createTestStore();
+  const COUNT = 1000;
+
+  const initialRows = Array.from({ length: COUNT }, (_, i) => ({
+    id: `r_${i}`,
+    value: i,
+  }));
+
+  const rows = sm.reactiveCell(initialRows);
+
+  let sortedIdsRuns = 0;
+  const sortedIds = sm.computedCell(() => {
+    sortedIdsRuns++;
+    return rows.watchSortedIds();
+  });
+
+  let deletedWatcherRuns = 0;
+  const deletedWatcher = sm.computedCell(() => {
+    deletedWatcherRuns++;
+    return rows.watchDeleted();
+  });
+
+  let itemComputes = 0;
+  const itemViews = initialRows.map((row) => {
+    const cell = rows.getItemCellById(row.id);
+    return sm.computedCell(() => {
+      itemComputes++;
+      return cell.get()?.value;
+    });
+  });
+
+  // Прогрев
+  sortedIds.get();
+  deletedWatcher.get();
+  itemViews.forEach((v) => v.get());
+
+  sortedIdsRuns = 0;
+  deletedWatcherRuns = 0;
+  itemComputes = 0;
+
+  event(
+    'stressSortAndClear1000',
+    'Разворот 1000 строк через .sort(), удаление 100 строк и полная очистка в []',
+    async ({ happend, eventTesting }) => {
+      // 1. Мутирующая сортировка в обратном порядке (1000 -> 0)
+      rows.sort((a, b) => b.value - a.value);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const currentAfterSort = sortedIds.get();
+      const afterReverseSort = {
+        sortedIdsRuns,
+        deletedWatcherRuns,
+        itemComputes,
+        firstId: currentAfterSort[0],
+        lastId: currentAfterSort[COUNT - 1],
+        firstSyncId: rows.getIdByIndex(0),
+        orderOfR0: rows.getOrderById('r_0'),
+      };
+
+      // 2. Удаляем каждую 10-ю строку (ровно 100 элементов)
+      rows.set((current) => current.filter((_, idx) => idx % 10 !== 0));
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const afterDelete100 = {
+        remainingCount: sortedIds.get().length,
+        deletedCount: deletedWatcher.get().length,
+        deletedWatcherRuns,
+        // Пересчитаться должны ТОЛЬКО 100 удалённых ячеек (получив undefined), остальные 900 молчат!
+        itemComputes,
+      };
+
+      // 3. Полная очистка оставшихся 900 строк в []
+      rows.set([]);
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      eventTesting.mustBeFasterThan(200);
+
+      happend(true, {
+        afterReverseSort,
+        afterDelete100,
+        afterClear: {
+          remainingCount: sortedIds.get().length,
+          deletedCount: deletedWatcher.get().length,
+          totalItemComputes: itemComputes,
+          sampleDeletedVal: itemViews[5].get(),
+        },
+      });
+    },
+    { timeout: 1000 }
+  );
+
+  when('stressSortAndClear1000', ({ eventData, value: v }) => {
+    v(
+      'Мутирующий .sort() развернул 1000 элементов без пересчёта ячеек и без ложного watchDeleted',
+      () => eventData.afterReverseSort,
+      (t) =>
+        t.mustBeEquals(
+          'sortedIdsRuns=1, itemComputes=0, r_999 первый, r_0 на 999 месте',
+          {
+            sortedIdsRuns: 1,
+            deletedWatcherRuns: 0,
+            itemComputes: 0,
+            firstId: 'r_999',
+            lastId: 'r_0',
+            firstSyncId: 'r_999',
+            orderOfR0: 999,
+          }
+        )
+    );
+    v(
+      'Удаление 100 строк обновило watchDeleted(100) и пересчитало ровно 100 удалённых ячеек из 1000',
+      () => eventData.afterDelete100,
+      (t) =>
+        t.mustBeEquals('remaining=900, deleted=100, itemComputes=100', {
+          remainingCount: 900,
+          deletedCount: 100,
+          deletedWatcherRuns: 1,
+          itemComputes: 100,
+        })
+    );
+    v(
+      'Полная очистка в [] обнулила список и довела счётчик пересчётов ячеек ровно до 1000',
+      () => eventData.afterClear,
+      (t) =>
+        t.mustBeEquals('remaining=0, deleted=900, totalItemComputes=1000', {
+          remainingCount: 0,
+          deletedCount: 900,
+          totalItemComputes: 1000,
+          sampleDeletedVal: undefined,
+        })
     );
   });
 });

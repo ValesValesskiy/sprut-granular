@@ -98,8 +98,12 @@ type ArrayDecorationManagement<
     getComparableKeys?: GetComparableKeys<Item[]>
   ) => ReturnType<Source['get']>;
   getOrderById: (id: ArrayItemId) => number | null;
-  getComputedOrderById: (id: ArrayItemId) => number | null;
-  getComputedOrderByIdRelative: (id: ArrayItemId) => number | null;
+  watchOrderById: (id: ArrayItemId) => number | null;
+  watchOrderByIdRelativeNeighbors: (id: ArrayItemId) => number | null;
+  getIdByIndex: (id: number) => ArrayItemId | null;
+  watchIdByIndex: (id: number) => ArrayItemId | null;
+  getSortedIds: () => ArrayItemId[];
+  watchSortedIds: () => ArrayItemId[];
   getItemCellById: (
     id: ArrayItemId,
     options?: ArrayCellOptions
@@ -415,24 +419,50 @@ export function createStateMachine({
 
     // Если усложнять функцию, то в ключах внутри getItemCellById нвдо дёргать будет management.getOrderById вместо прямого доступа к sortedIds
     management.getOrderById = (id) => sortedIds.get(id) ?? null;
+    management.watchOrderById = (id) => {
+      management.get(() => [id, sortedIds.get(id) ?? null]);
 
-    management.getComputedOrderByIdRelative = (id) => {
+      return sortedIds.get(id) ?? null;
+    };
+    management.watchOrderByIdRelativeNeighbors = (id) => {
       const getNeighbors = () => {
         const idx = sortedIds.get(id);
 
         if (idx === undefined) return [];
 
-        return [idMapByIndex[idx - 1] ?? null, idMapByIndex[idx + 1] ?? null];
+        return [
+          id,
+          idMapByIndex[idx - 1] ?? null,
+          idMapByIndex[idx + 1] ?? null,
+        ];
       };
 
       management.get(getNeighbors);
+
       return sortedIds.get(id) ?? null;
     };
 
-    management.getComputedOrderById = (id) => {
-      management.get(() => [sortedIds.get(id)]);
+    management.getIdByIndex = (index) => idMapByIndex[index] ?? null;
+    management.watchIdByIndex = (index) => {
+      management.get(() => [index, idMapByIndex[index] ?? null]);
 
-      return sortedIds.get(id) ?? null;
+      return idMapByIndex[index] ?? null;
+    };
+
+    const cachedSortedIdsResult: ArrayItemId[] = [];
+    management.getSortedIds = () => {
+      if (!cachedSortedIdsResult.length) {
+        for (let i in idMapByIndex) {
+          cachedSortedIdsResult[Number(i)] = idMapByIndex[i];
+        }
+      }
+
+      return [...cachedSortedIdsResult];
+    };
+    management.watchSortedIds = () => {
+      management.get(() => [addedVersion, deletedVersion, sortedVersion]);
+
+      return management.getSortedIds();
     };
 
     management.getItemCellById = (
@@ -678,6 +708,9 @@ export function createStateMachine({
         }
 
         if (isChanged) {
+          sortedVersion++;
+          cachedSortedIdsResult.length = 0;
+
           triggerSubscribers(
             subs,
             management as unknown as AnyReadableCell,
@@ -758,6 +791,7 @@ export function createStateMachine({
 
     let addedVersion = 0;
     let deletedVersion = 0;
+    let sortedVersion = 0;
 
     management.watchAdded = () => {
       management.get(() => [addedVersion]);
@@ -788,12 +822,16 @@ export function createStateMachine({
         const array = getRawArray();
         const prevCellMapById = cellMapById;
 
+        let hasOrderChanged = false;
+
+        cachedSortedIdsResult.length = 0;
+
         cellMapById = {};
 
         mapById = {};
         idMapByIndex = {};
 
-        const prevIds = new Set(sortedIds.keys());
+        const prevIds = new Map(sortedIds);
         sortedIds.clear();
 
         lastUpdateDetails.added.length = 0;
@@ -801,15 +839,19 @@ export function createStateMachine({
 
         for (let i = 0; i < array.length; i++) {
           const item = array[i];
-
           const id = getListCellId(item, i, array);
 
           mapById[id] = item;
           idMapByIndex[i] = id;
 
-          if (prevIds.has(id)) {
+          const prevIndex = prevIds.get(id);
+
+          if (prevIndex !== undefined) {
             if (prevCellMapById[id]) {
               cellMapById[id] = prevCellMapById[id];
+            }
+            if (prevIndex !== i) {
+              hasOrderChanged = true;
             }
 
             prevIds.delete(id);
@@ -820,10 +862,11 @@ export function createStateMachine({
           sortedIds.set(id, i);
         }
 
-        lastUpdateDetails.deleted.push(...prevIds);
+        lastUpdateDetails.deleted.push(...prevIds.keys());
 
         if (lastUpdateDetails.added.length > 0) addedVersion++;
         if (lastUpdateDetails.deleted.length > 0) deletedVersion++;
+        if (hasOrderChanged) sortedVersion++;
       },
     };
   }

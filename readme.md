@@ -32,7 +32,7 @@
 - [Ключи инвалидации при чтении через get(comparableKeys) (динамические)](#dynamicKeyDescriptors)
 - [Работа с массивами, слои преобразования, работа с элементами массива](#arrays)
 - [Слои преобразования массива](#arrayReducers)
-- [Работа с элементами массива](#arrayItems)
+- [Работа с элементами и структурой массива (get* и watch*)](#arrayItems)
 - [Асинхронные вызовы в computed - asyncStacking / asyncStackedAction / pipe](#async)
 - [Реактивные действия - actionCell](#action)
 - [Событийные триггеры, провокаторы - eventCell](#event)
@@ -132,7 +132,6 @@ console.log(total.get()); // 400
 Зависимости отслеживаются динамически на каждом пересчёте: если ветка `if/else` перестала читать какую-то ячейку, подписка на неё автоматически отпадает.
 
 <br>
-
 ## <span id="objects">Работа с объектами:</span>
 
 - [К оглавлению](#contents)
@@ -235,7 +234,7 @@ user.set({ ...user.get(), lastSeen: 200 });
 
 <br>
 
-Если в `reactiveCell` или `computedCell` передан массив, ячейка получает расширенный интерфейс для работы со списком (`size()`, `map()`, `filter()`, `reduce()`, `sort()`, `getItemCellById()`, `getItemCellByIndex()`, `getBindItemCellByIndex()`, `getItemCells()`, `getBindItemCells()`, `getOrderById()`).
+Если в `reactiveCell` или `computedCell` передан массив, ячейка получает расширенный интерфейс для работы со списком (`size()`, `map()`, `filter()`, `reduce()`, `slice()`, точечный доступ к элементам и индексам).
 
 - В `reactiveCell` массив определяется автоматически. Если элементы являются объектами с полем `id` (`string | number | symbol`), опции можно не передавать — идентификатор подхватится автоматически.
 - В `computedCell` для массивов объектов с полем `id` необходимо передать флаг `{ isArray: true }` (так как вычисление ленивое).
@@ -250,11 +249,8 @@ const users = reactiveCell([
   { id: 2, name: 'Bob' },
 ]);
 
-// Вычисляемый массив с полем id
-const sortedUsers = computedCell(
-  () => [...users.get()].sort((a, b) => a.name.localeCompare(b.name)),
-  { isArray: true }
-);
+// Вычисляемый массив с полем id (используем .toSorted() вместо мутирующего .sort())
+const sortedUsers = users.toSorted((a, b) => a.name.localeCompare(b.name));
 
 // Кастомный идентификатор элемента
 const tags = reactiveCell(['js', 'ts'], {
@@ -264,7 +260,12 @@ const tags = reactiveCell(['js', 'ts'], {
 console.log(users.size()); // 2
 ```
 
-Метод `users.sort((a, b) => ...)` мутирует массив на месте, пересчитывает внутреннюю карту индексов `sortedIds` и оповещает подписчиков только если порядок элементов реально изменился.
+### Мутирующие методы для `reactiveCell`
+
+На реактивных массивах (`reactiveCell`) доступны мутирующие методы, которые батчатся внутри одного тика:
+
+- `push(...items)` / `pop()` / `shift()` / `unshift(...items)` / `splice(start, deleteCount?, ...items)` — планируют обновление через `set()` и вычисляют дельту `added` / `deleted`.
+- `sort(sortHandler?)` — мутирует исходный массив на месте, пересчитывает внутреннюю карту индексов `sortedIds` и оповещает подписчиков **только если порядок элементов реально изменился**.
 
 <br>
 
@@ -274,7 +275,13 @@ console.log(users.size()); // 2
 
 <br>
 
-Методы `.map()` и `.filter()` на реактивном массиве возвращают новый реактивный массив (`ArrayDecorationManagement<ComputedManagement<...>>`), который наследует `getListCellId` и `getListCellKey`, позволяя строить цепочки преобразований:
+Методы преобразования на реактивном массиве возвращают новый реактивный массив (`ArrayDecorationManagement<ComputedManagement<...>>`), который наследует `getListCellId` и `getListCellKey`, позволяя строить цепочки:
+
+- `.map(mapHandler)` — реактивное отображение элементов (кешируется в `WeakMap` по ссылке на `mapHandler`).
+- `.filter(filterHandler)` — реактивная фильтрация элементов (кешируется в `WeakMap` по ссылке на `filterHandler`).
+- `.slice(start?, end?)` — реактивный срез массива.
+- `.toSorted(sortHandler?)` — доступен на `computedCell`-массивах; создаёт отсортированную копию без мутации исходного списка.
+- `.reduce(reduceHandler, initialValue, options?)` — свёртка массива. В качестве `initialValue` можно передать функцию-фабрику `() => []`, чтобы на каждом пересчёте создавался свежий аккумулятор. Если `.reduce()` возвращает новый массив, третьим аргументом передаются `{ isArray: true }` (и `getListCellId`, если у элементов нет поля `id`).
 
 ```ts
 const { reactiveCell } = createStateMachine();
@@ -287,54 +294,69 @@ const numbers = reactiveCell([
 
 const activeDoubled = numbers
   .filter((item) => item.active)
+  .toSorted((a, b) => b.val - a.val)
   .map((item) => ({ id: item.id, val: item.val * 2 }));
 
 console.log(activeDoubled.get());
-// [{ id: 1, val: 20 }, { id: 3, val: 60 }]
+// [{ id: 3, val: 60 }, { id: 1, val: 20 }]
 
 const sum = activeDoubled.reduce((acc, item) => acc + item.val, 0);
 console.log(sum.get()); // 80
 ```
 
 **Кеширование срезов `map` и `filter`:**
-Созданные через `.map(fn)` и `.filter(fn)` производные ячейки кешируются во внутренних `WeakMap` по ссылке на переданную функцию-обработчик (`fn`). Если вызывать `.map(fn)` или `.filter(fn)` повторно с той же ссылкой на функцию (например, вынесенной за пределы компонента или эффекта), новый `computedCell` не создаётся — возвращается уже существующий реактивный срез. Как только ссылка на функцию перестаёт использоваться, сборщик мусора автоматически очищает кеш.
-
-В метод `.reduce(fn, initialValue, options?)` в качестве `initialValue` можно передать функцию-фабрику `() => []`, чтобы на каждом пересчёте создавался свежий аккумулятор без мутации исходного. Если `.reduce()` возвращает новый массив, третьим аргументом передаются `{ isArray: true }` (и `getListCellId`, если у элементов нет поля `id`).
+Созданные через `.map(fn)` и `.filter(fn)` производные ячейки кешируются во внутренних `WeakMap` по ссылке на переданную функцию-обработчик (`fn`). Если вызывать `.map(fn)` или `.filter(fn)` повторно с той же ссылкой на функцию, новый `computedCell` не создаётся — возвращается уже существующий реактивный срез.
 
 <br>
 
-## <span id="arrayItems">Работа с элементами массива:</span>
+## <span id="arrayItems">Работа с элементами и структурой массива (get* и watch*):</span>
 
 - [К оглавлению](#contents)
 
 <br>
 
-Для гранулярной подписки на конкретный элемент списка без перерисовки всего массива используются мемоизированные ячейки элементов:
+Для гранулярной подписки на отдельные элементы, их позиции и структуру списка без перерисовки при изменении внутренних полей используются специализированные методы. Все методы разделены по единому соглашению:
 
-- `getItemCellById(id, options?)` — возвращает `ComputedManagement<Item>` для элемента с указанным `id`. Если `getListCellKey` и `keyDescriptors` не переданы, отслеживает изменение ссылки на сам элемент массива; если ключи переданы — проверяет только их. По умолчанию не реагирует на изменение позиции элемента в массиве, если не передано `{ watchOrder: true }`.
-- `getItemCellByIndex(index, options?)` — возвращает ячейку, привязанную строго к позиции `index` в массиве (при сортировке или удалении элементов вернёт новый элемент, оказавшийся на этом индексе).
+- **`get*`** — синхронное чтение текущего значения **без создания подписки**.
+- **`watch*`** — реактивное чтение **с точечной подпиской** (срабатывает только при изменении конкретного отслеживаемого среза).
+
+### Ячейки элементов
+
+- `getItemCellById(id, options?)` — возвращает мемоизированную `ComputedManagement<Item>` для элемента с указанным `id`. Если `getListCellKey` и `keyDescriptors` не переданы, отслеживает изменение ссылки на сам элемент; если ключи переданы — проверяет только их. По умолчанию не реагирует на изменение позиции элемента, если не передано `{ watchOrder: true }`.
+- `getItemCellByIndex(index, options?)` — возвращает ячейку, привязанную строго к позиции `index` (при сортировке или удалении вернёт новый элемент, оказавшийся на этом индексе).
 - `getBindItemCellByIndex(index, options?)` — находит элемент по текущему `index` в момент вызова, но далее привязывается к нему по `id` (с включённым `{ watchOrder: true }`).
-- `getItemCells(options?)` / `getBindItemCells(options?)` — возвращают массив ячеек для всех текущих элементов (по индексам или с привязкой по `id` соответственно).
-- `getOrderById(id)` — возвращает текущий индекс элемента по его `id` (или `null`).
+- `getItemCells(options?)` / `getBindItemCells(options?)` — возвращают массив ячеек для всех текущих элементов.
+
+### Методы порядка, списка ID и дельты изменений
+
+- `getOrderById(id)` / `watchOrderById(id)` — возвращает текущий индекс элемента по `id` (или `null`). Реактивная версия просыпается только при смене индекса этого элемента или его удалении.
+- `watchOrderByIdRelativeNeighbors(id)` — реактивно возвращает индекс элемента, но срабатывает **только если сменились его непосредственные соседи** (`index - 1` или `index + 1`). Идеально для DOM-перестановок (`insertBefore`), когда вставка в начало списка не требует переставлять хвост.
+- `getIdByIndex(index)` / `watchIdByIndex(index)` — возвращает `id` элемента, находящегося на позиции `index` (или `null`).
+- `getSortedIds()` / `watchSortedIds()` — возвращает актуальный массив `id` в текущем порядке. `watchSortedIds()` срабатывает **только при добавлении, удалении или перестановке элементов**, полностью игнорируя обновление полей внутри существующих элементов.
+- `getUpdateDetails()` / `watchUpdateDetails()` — возвращает объект `{ added: ArrayItemId[], deleted: ArrayItemId[] }` с изменениями последнего обновления.
+- `watchAdded()` / `watchDeleted()` — точечные реактивные подписки только на добавленные или только на удалённые `id`.
 
 ```ts
-const { reactiveCell, actionCell } = createStateMachine();
+const { reactiveCell, computedCell, actionCell } = createStateMachine();
 
 const list = reactiveCell([
-  { id: 'a', text: 'Первый' },
-  { id: 'b', text: 'Второй' },
+  { id: 'a', text: 'Первый', order: 2 },
+  { id: 'b', text: 'Второй', order: 1 },
 ]);
 
 const itemA = list.getItemCellById('a');
 
-const logItem = actionCell(() => {
-  console.log('Элемент A:', itemA.get());
+// Следит только за структурой и порядком списка (не дёргается при мутации text)
+const renderList = actionCell(() => {
+  const ids = list.watchSortedIds();
+  console.log('Порядок ID:', ids);
 });
 
-logItem(); // Элемент A: { id: 'a', text: 'Первый' }
+renderList(); // Порядок ID: ['a', 'b']
 
-// Сортировка не вызовет срабатывание itemA, так как watchOrder: false
-list.sort((a, b) => b.id.localeCompare(a.id));
+// Сортировка обновит renderList, но не затронет itemA (так как watchOrder: false)
+list.sort((a, b) => a.order - b.order);
+// Порядок ID: ['b', 'a']
 ```
 
 <br>

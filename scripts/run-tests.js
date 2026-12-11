@@ -7,7 +7,7 @@ await runTestSuite({
   buildFile: buildFileForTest,
   isSync: true,
   saveHtmlResultTo: './test-result.html',
-  //viewerTemplatePath: '../sprut-check-view/_testViewer2.html',
+  viewerTemplatePath: '../sprut-check-view/_testViewer2.html',
   onComplete: (reports) => {
     let isError = false;
 
