@@ -24,4 +24,12 @@
 
 - Добавил `getIdByIndex` по аналогии с `getOrderById`;
 
+- Заменил `getComputedOrderByIdRelative` и `getComputedOrderById` на `watchOrderByIdRelativeNeighbors` и `watchOrderById`
+
+- Исправил баги отслеживания изменений при сортировке ил set() нового массива
+
+- Добавил `watchSortedIds`, `watchIdByIndex`,
+
+- Обновил тесты, обновил readme.md
+
 ---
