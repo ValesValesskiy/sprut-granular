@@ -688,36 +688,13 @@ export function createStateMachine({
 
     if (!management.isComputed()) {
       management.sort = (sortHandler) => {
-        lastUpdateDetails.added.length = 0;
-        lastUpdateDetails.deleted.length = 0;
+        management.set((_prev, pending) => {
+          pending.sort(sortHandler);
 
-        const array = getRawArray();
-        let isChanged = false;
+          return pending;
+        });
 
-        array.sort(sortHandler);
-
-        for (let i = 0; i < array.length; i++) {
-          const itemId = getListCellId(array[i], i, array);
-
-          if (i !== sortedIds.get(itemId)) {
-            sortedIds.set(itemId, i);
-            idMapByIndex[i] = itemId;
-
-            isChanged = true;
-          }
-        }
-
-        if (isChanged) {
-          sortedVersion++;
-          cachedSortedIdsResult.length = 0;
-
-          triggerSubscribers(
-            subs,
-            management as unknown as AnyReadableCell,
-            array,
-            cellId
-          );
-        }
+        return management;
       };
 
       management.push = (...items: Item[]) => {
@@ -864,9 +841,15 @@ export function createStateMachine({
 
         lastUpdateDetails.deleted.push(...prevIds.keys());
 
-        if (lastUpdateDetails.added.length > 0) addedVersion++;
-        if (lastUpdateDetails.deleted.length > 0) deletedVersion++;
-        if (hasOrderChanged) sortedVersion++;
+        if (lastUpdateDetails.added.length > 0) {
+          addedVersion++;
+        }
+        if (lastUpdateDetails.deleted.length > 0) {
+          deletedVersion++;
+        }
+        if (hasOrderChanged) {
+          sortedVersion++;
+        }
       },
     };
   }
